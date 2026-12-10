@@ -114,6 +114,9 @@ Options:
                             TLS_AES_128_GCM_SHA256:
                             TLS_CHACHA20_POLY1305_SHA256:
                             TLS_AES_256_GCM_SHA384)
+      --tls-groups  <LIST>  Key-exchange groups to offer, in preference
+                            order, joined by ':' (default X25519MLKEM768:
+                            x25519:secp256r1:secp384r1)
       --tls-cacert  <FILE>  Trust the PEM CA certificates in FILE instead
                             of the system store
       --plain               Append-only output instead of a live dashboard
@@ -280,7 +283,7 @@ combination the handshakes settled on, so a fleet behind a balancer that split
 between two suites says so:
 
 ```
-  tls 1.3: TLS_AES_128_GCM_SHA256, x25519  ·  20 handshakes
+  tls 1.3: TLS_AES_128_GCM_SHA256, X25519MLKEM768  ·  20 handshakes
 ```
 
 `--format json` carries the same as a `tls` object, alongside what was offered
@@ -291,6 +294,15 @@ between two suites says so:
   server under the suite a client without AES hardware would pick. The default
   offers `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
   `TLS_AES_256_GCM_SHA384`, in that order.
+- `--tls-groups` does the same for key exchange: `X25519MLKEM768`, `x25519`,
+  `secp256r1` (or `P-256`) and `secp384r1` (or `P-384`). The default offers
+  them in that order — post-quantum first, as current browsers and OpenSSL 3.5
+  do — and the first ClientHello carries two key shares, the hybrid's and
+  X25519's, so a server without the hybrid still answers in one round trip.
+  The hybrid's share is 1,216 bytes and its keypair costs CPU on every
+  handshake; `--tls-groups x25519` measures without it. Whatever group a list
+  leads with gets the first share, and a post-quantum lead also brings the
+  first classical group after it.
 - `--tls-cacert FILE` trusts the PEM certificates in `FILE` *instead of* the
   system store — the way to verify a server behind a private CA without `-k`,
   which skips verification and with it the verification's cost.
@@ -299,7 +311,7 @@ A server that shares nothing with the offer ends the handshake with an alert,
 and zrk names it:
 
 ```
-zrk: no request completed; connecting failed: TlsHandshakeRefused (the server sent a handshake_failure alert; it may share no suite or group with --tls-ciphers)
+zrk: no request completed; connecting failed: TlsHandshakeRefused (the server sent a handshake_failure alert; it may share no suite or group with zrk's offer, which --tls-ciphers and --tls-groups set)
 ```
 
 ### HTTP/3

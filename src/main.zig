@@ -403,7 +403,7 @@ fn printBodyError(io: Io, path: []const u8, err: anyerror) !void {
 
 fn printNothingCompleted(io: Io, counters: connection.Counters) !void {
     var buf: [512]u8 = undefined;
-    var hint_buf: [160]u8 = undefined;
+    var hint_buf: [256]u8 = undefined;
     // The connect failure is the reason only when connecting is all that
     // failed; one early refusal followed by a run of timeouts is a run of
     // timeouts.
@@ -437,7 +437,10 @@ fn printNothingCompleted(io: Io, counters: connection.Counters) !void {
             // the hello — which, with a narrowed offer, is the first thing
             // to check.
             const no_overlap = alert == 40 or alert == 71;
-            const why: []const u8 = if (no_overlap) "; it may share no suite or group with --tls-ciphers" else "";
+            // Named as the knobs, not as the cause: this runs without the
+            // config, and a server with no overlap refuses the default offer
+            // just the same.
+            const why: []const u8 = if (no_overlap) "; it may share no suite or group with zrk's offer, which --tls-ciphers and --tls-groups set" else "";
             break :refused std.fmt.bufPrint(&hint_buf, " (the server sent a {s} alert{s})", .{ name, why }) catch "";
         },
         error.HandshakeTimeout => " (the handshake did not finish within --timeout)",
@@ -604,6 +607,7 @@ fn printUsageError(io: Io, err: cli.ParseError) !void {
         error.Http3WithoutTls => "zrk: --http3 needs an https:// URL; QUIC has no cleartext mode\n\n",
         error.Http3BodyTooLarge => "zrk: the request is too large for --http3; its headers and --body must fit one QUIC stream write\n\n",
         error.InvalidTlsCiphers => "zrk: invalid --tls-ciphers (expected TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256, joined by ':', each at most once)\n\n",
+        error.InvalidTlsGroups => "zrk: invalid --tls-groups (expected X25519MLKEM768, x25519, secp256r1 or secp384r1, joined by ':', each at most once)\n\n",
         error.TlsCacertWithInsecure => "zrk: --tls-cacert and -k contradict each other; -k checks no certificate at all\n\n",
         error.TlsWithoutHttps => "zrk: --tls-* flags need an https:// URL\n\n",
         error.ScriptViaStreams => "zrk: -s is --streams here; run a wrk script with --script FILE\n\n",

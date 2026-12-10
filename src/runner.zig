@@ -224,7 +224,7 @@ pub fn run(
         .stop = &stop,
         .allocator = arena,
         .ca_store = ca_ptr,
-        .tls = if (cfg.tls_ciphers) |offer| .{ .cipher_suites = offer } else .{},
+        .tls = cfg.tlsOptions(),
         .dynamic = dynamic_ptr,
         // histogram/counters/stats_mutex/tls_state/index are filled in by buildParams.
         .histogram = undefined,

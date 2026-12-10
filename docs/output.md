@@ -43,7 +43,7 @@ many runs into one aggregate — none of which the summarized percentiles allow.
 An `https://` run gets one more key; a cleartext run has none.
 
 ```json
-  "tls": { "version": "1.3", "handshakes": 20, "sessions": [ { "cipher": "TLS_CHACHA20_POLY1305_SHA256", "group": "x25519", "handshakes": 20 } ], "offered": { "ciphers": [ "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256" ] } },
+  "tls": { "version": "1.3", "handshakes": 20, "sessions": [ { "cipher": "TLS_CHACHA20_POLY1305_SHA256", "group": "X25519MLKEM768", "handshakes": 20 } ], "offered": { "ciphers": [ "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256" ], "groups": [ "X25519MLKEM768", "x25519", "secp256r1", "secp384r1" ] } },
 ```
 
 - **`handshakes`** counts the TLS handshakes that completed, reconnects
@@ -54,7 +54,7 @@ An `https://` run gets one more key; a cleartext run has none.
   handshake alike — a balancer in front of differently configured servers, or a
   server preferring its own order.
 - **`offered`** is the ClientHello's offer, in preference order: the
-  `--tls-ciphers` list, or the default.
+  `--tls-ciphers` and `--tls-groups` lists, or the defaults.
 - **`version`** is always `1.3`; zrk speaks no other. It is there so a consumer
   does not have to know that.
 

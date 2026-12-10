@@ -117,6 +117,24 @@ pub const CipherSuite = zssl.cipher_suite.CipherSuite;
 pub const Options = struct {
     /// In preference order, each at most once (zssl asserts both).
     cipher_suites: []const CipherSuite = &zssl.cipher_suite.offer_default,
+    /// In preference order, each at most once.
+    groups: []const Group = &groups_default,
+    /// What the first ClientHello carries a share for: `keyShares(groups)`,
+    /// held here because zssl borrows the slice for the whole handshake and
+    /// an `Options` outlives every handshake made under it. Set through
+    /// `init`, which is what keeps it a subset of `groups` — zssl asserts it.
+    key_share_storage: [2]Group = .{ .x25519_mlkem768, .x25519 },
+    key_share_len: u8 = 2,
+
+    pub fn init(cipher_suites: []const CipherSuite, groups: []const Group) Options {
+        var options: Options = .{ .cipher_suites = cipher_suites, .groups = groups };
+        options.key_share_len = @intCast(keyShares(groups, &options.key_share_storage).len);
+        return options;
+    }
+
+    pub fn keyShareGroups(self: *const Options) []const Group {
+        return self.key_share_storage[0..self.key_share_len];
+    }
 };
 
 /// A suite's IANA name (RFC 8446 §B.4): how `--tls-ciphers` takes it, and
@@ -140,6 +158,10 @@ pub fn parseSuite(name: []const u8) ?CipherSuite {
 /// The key-exchange groups zssl can negotiate (RFC 8446 §4.2.7), by wire
 /// code point.
 pub const Group = enum(u16) {
+    /// ML-KEM-768 and X25519 together (RFC 10024, which was
+    /// draft-ietf-tls-ecdhe-mlkem): secure if either is, which is how
+    /// post-quantum key exchange is deployed.
+    x25519_mlkem768 = 0x11ec,
     x25519 = 0x001d,
     secp256r1 = 0x0017,
     secp384r1 = 0x0018,
@@ -147,12 +169,62 @@ pub const Group = enum(u16) {
     /// The IANA registry's spelling, which OpenSSL's `-groups` also takes.
     pub fn name(group: Group) []const u8 {
         return switch (group) {
+            .x25519_mlkem768 => "X25519MLKEM768",
             .x25519 => "x25519",
             .secp256r1 => "secp256r1",
             .secp384r1 => "secp384r1",
         };
     }
+
+    /// Whether the exchange resists a quantum adversary.
+    pub fn postQuantum(group: Group) bool {
+        return group == .x25519_mlkem768;
+    }
 };
+
+/// The group `name` spells, in any case, or null. Takes the registry's names
+/// and the NIST/OpenSSL aliases for the two curves, since `-groups P-256` is
+/// how most people have typed it before.
+pub fn parseGroup(name: []const u8) ?Group {
+    for (std.enums.values(Group)) |group| {
+        if (std.ascii.eqlIgnoreCase(name, group.name())) return group;
+    }
+    const aliases = [_]struct { []const u8, Group }{
+        .{ "P-256", .secp256r1 },
+        .{ "prime256v1", .secp256r1 },
+        .{ "P-384", .secp384r1 },
+    };
+    for (aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(name, alias[0])) return alias[1];
+    }
+    return null;
+}
+
+/// The groups offered when `--tls-groups` is not given, in preference
+/// order: the hybrid first, as Chrome, Firefox and OpenSSL 3.5 offer it,
+/// then the classical three.
+pub const groups_default = [_]Group{ .x25519_mlkem768, .x25519, .secp256r1, .secp384r1 };
+
+/// Which of `groups` the first ClientHello carries a key share for: the
+/// preferred one, and — when that one is post-quantum — the first classical
+/// group after it too.
+///
+/// That second share is the browsers' trade, and it matters more here than
+/// it does to them: a server without the hybrid answers on the classical
+/// share in one round trip, where a hello sharing the hybrid alone would be
+/// retried into a second — and a load generator that adds a round trip to
+/// every handshake against most of today's servers is measuring itself.
+pub fn keyShares(groups: []const Group, out: *[2]Group) []const Group {
+    std.debug.assert(groups.len >= 1);
+    out[0] = groups[0];
+    if (!groups[0].postQuantum()) return out[0..1];
+    for (groups[1..]) |group| {
+        if (group.postQuantum()) continue;
+        out[1] = group;
+        return out[0..2];
+    }
+    return out[0..1];
+}
 
 /// What one handshake settled. No version: both engines speak TLS 1.3 and
 /// nothing else, so the report states it rather than counting it.
@@ -214,16 +286,24 @@ pub const SessionTally = struct {
     }
 };
 
-/// The scalar zssl takes for the group a HelloRetryRequest may name.
-const RetryScalar = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
+/// The private material zssl takes for each first-hello key share, and for
+/// the group a HelloRetryRequest may name: sized for the widest group, which
+/// is the hybrid's ML-KEM seed and X25519 scalar together.
+const SharePrivate = @FieldType(zssl.ClientHandshake.Config, "key_share_private");
+const RetryPrivate = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
 
-/// Random bytes one handshake draws: the client random, the X25519 scalar,
-/// and a scalar for the group a HelloRetryRequest may name. That last one is
-/// drawn on every handshake and used on few: without it zssl refuses any
-/// retry, and a server that will only key on secp256r1 or secp384r1 — both
-/// of which zssl advertises — fails every handshake it could have completed
-/// in one more round trip.
-pub const entropy_bytes = 32 + 32 + @sizeOf(RetryScalar);
+/// Random bytes one handshake draws: the client random, the private material
+/// for both first-hello key shares, and the retry's. All of it every time,
+/// though a classical lead leaves the second share unused and most handshakes
+/// never retry: without the retry's, zssl refuses any HelloRetryRequest, and
+/// a server that keys only on a group the hello did not share fails every
+/// handshake it could have completed in one more round trip.
+pub const entropy_bytes = 32 + @sizeOf(SharePrivate) + @sizeOf(RetryPrivate);
+
+comptime {
+    // `Options.key_share_storage` holds as many shares as zssl takes.
+    std.debug.assert(zssl.ClientHandshake.key_shares_max == 2);
+}
 
 /// Whether `host` belongs in SNI. RFC 6066 §3 does not permit an IP literal
 /// in HostName, and QUICHE (envoy's QUIC) closes a handshake that sends one
@@ -251,11 +331,15 @@ pub fn clientConfig(
     reassembly: []u8,
 ) zssl.ClientHandshake.Config {
     const verifying = trust.bundle != null;
+    const share_end = 32 + @sizeOf(SharePrivate);
     return .{
         .client_random = entropy[0..32].*,
-        .x25519_private = entropy[32..64].*,
-        .retry_key_share_private = entropy[64..][0..@sizeOf(RetryScalar)].*,
+        .key_share_private = @bitCast(entropy[32..share_end].*),
+        .retry_key_share_private = entropy[share_end..][0..@sizeOf(RetryPrivate)].*,
         .cipher_suites = options.cipher_suites,
+        // `Group` is the wire code point, so the slices are zssl's `u16`s.
+        .groups = @ptrCast(options.groups),
+        .key_shares = @ptrCast(options.keyShareGroups()),
         // Sent under `-k` too: a server that needs it to pick a certificate
         // needs it either way, and withholding it would change which endpoint
         // is being measured.
@@ -1072,4 +1156,55 @@ test "alertName names the alerts zssl knows and declines the rest" {
     try std.testing.expectEqualStrings("handshake_failure", alertName(40).?);
     try std.testing.expectEqualStrings("protocol_version", alertName(70).?);
     try std.testing.expectEqual(@as(?[]const u8, null), alertName(255));
+}
+
+test "parseGroup takes the registry names and the curves' common aliases" {
+    for (std.enums.values(Group)) |group| {
+        try std.testing.expectEqual(group, parseGroup(group.name()).?);
+    }
+    try std.testing.expectEqual(Group.x25519_mlkem768, parseGroup("x25519mlkem768").?);
+    try std.testing.expectEqual(Group.secp256r1, parseGroup("P-256").?);
+    try std.testing.expectEqual(Group.secp256r1, parseGroup("prime256v1").?);
+    try std.testing.expectEqual(Group.secp384r1, parseGroup("p-384").?);
+    // Registered, and not something zssl can key.
+    try std.testing.expectEqual(@as(?Group, null), parseGroup("x448"));
+    try std.testing.expectEqual(@as(?Group, null), parseGroup("SecP256r1MLKEM768"));
+}
+
+test "keyShares: the preferred group, and a classical fallback behind a post-quantum one" {
+    var out: [2]Group = undefined;
+    // The default: the hybrid and X25519, so a server without the hybrid
+    // answers in one round trip.
+    try std.testing.expectEqualSlices(Group, &.{ .x25519_mlkem768, .x25519 }, keyShares(&groups_default, &out));
+    // The fallback is the first classical group named, whichever it is.
+    try std.testing.expectEqualSlices(Group, &.{ .x25519_mlkem768, .secp256r1 }, keyShares(&.{ .x25519_mlkem768, .secp256r1, .x25519 }, &out));
+    // Classical first: one share, and the hybrid is what a retry reaches.
+    try std.testing.expectEqualSlices(Group, &.{.x25519}, keyShares(&.{ .x25519, .x25519_mlkem768 }, &out));
+    // The hybrid alone is the hybrid alone: asked for, so no fallback.
+    try std.testing.expectEqualSlices(Group, &.{.x25519_mlkem768}, keyShares(&.{.x25519_mlkem768}, &out));
+}
+
+test "Options' defaults are what init derives, so zssl's subset assert holds either way" {
+    const defaults: Options = .{};
+    const derived: Options = .init(defaults.cipher_suites, defaults.groups);
+    try std.testing.expectEqualSlices(Group, derived.keyShareGroups(), defaults.keyShareGroups());
+    // A narrowed list re-derives its shares rather than keeping the default's.
+    const classical: Options = .init(defaults.cipher_suites, &.{ .secp384r1, .x25519 });
+    try std.testing.expectEqualSlices(Group, &.{.secp384r1}, classical.keyShareGroups());
+}
+
+test "clientConfig hands zssl the groups and shares as wire code points" {
+    var entropy: [entropy_bytes]u8 = @splat(0x5a);
+    var trust: Trust = .{ .io = std.testing.io, .bundle = null, .host = "zrk.test" };
+    var reassembly: [reassembly_bytes]u8 = undefined;
+    const options: Options = .init(&.{.aes_256_gcm_sha384}, &.{ .x25519_mlkem768, .secp256r1 });
+    const config = clientConfig(&entropy, "zrk.test", &.{"h2"}, &trust, &options, &reassembly);
+    try std.testing.expectEqualSlices(u16, &.{ 0x11ec, 0x0017 }, config.groups);
+    try std.testing.expectEqualSlices(u16, &.{ 0x11ec, 0x0017 }, config.key_shares);
+    try std.testing.expectEqualSlices(CipherSuite, &.{.aes_256_gcm_sha384}, config.cipher_suites);
+    // `-k`: nothing checked, CertificateVerify included.
+    try std.testing.expectEqual(zssl.ClientHandshake.CertificatePolicy.insecure_no_verification, config.certificate_policy);
+    // An IP literal goes without SNI; a name goes with it.
+    try std.testing.expectEqual(@as(?[]const u8, null), clientConfig(&entropy, "127.0.0.1", &.{"h2"}, &trust, &options, &reassembly).server_name);
+    try std.testing.expectEqualStrings("zrk.test", config.server_name.?);
 }

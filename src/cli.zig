@@ -154,6 +154,9 @@ pub const Config = struct {
     /// `--tls-cacert`: a PEM file of CA certificates to trust instead of the
     /// system store.
     tls_cacert: ?[]const u8 = null,
+    /// `--tls-groups`: the key-exchange groups to offer, in preference order.
+    /// Null offers `tls.groups_default`, X25519MLKEM768 first.
+    tls_groups: ?[]const tlsmod.Group = null,
     /// Emit append-only text lines instead of a redrawing TUI (for CI/pipes).
     plain: bool = false,
 
@@ -205,6 +208,11 @@ pub const Config = struct {
     /// be piped straight into a live plotter. stdout then belongs to the rows:
     /// the live dashboard is suppressed and the final report goes to `--output`
     /// if set, else stderr — otherwise the two would interleave on one stream.
+    /// The ClientHello offer the `--tls-*` flags make, defaults filled in.
+    pub fn tlsOptions(self: *const Config) tlsmod.Options {
+        const defaults: tlsmod.Options = .{};
+        return .init(self.tls_ciphers orelse defaults.cipher_suites, self.tls_groups orelse defaults.groups);
+    }
     pub fn timeseriesOnStdout(self: *const Config) bool {
         const path = self.timeseries_path orelse return false;
         return std.mem.eql(u8, path, "-");
@@ -236,6 +244,7 @@ pub const ParseError = error{
     Http3WithoutTls,
     Http3BodyTooLarge,
     InvalidTlsCiphers,
+    InvalidTlsGroups,
     TlsCacertWithInsecure,
     TlsWithoutHttps,
     ScriptViaStreams,
@@ -318,6 +327,9 @@ pub const usage =
     \\                            TLS_AES_128_GCM_SHA256:
     \\                            TLS_CHACHA20_POLY1305_SHA256:
     \\                            TLS_AES_256_GCM_SHA384)
+    \\      --tls-groups  <LIST>  Key-exchange groups to offer, in preference
+    \\                            order, joined by ':' (default X25519MLKEM768:
+    \\                            x25519:secp256r1:secp384r1)
     \\      --tls-cacert  <FILE>  Trust the PEM CA certificates in FILE instead
     \\                            of the system store
     \\      --plain               Append-only output instead of a live dashboard
@@ -411,6 +423,8 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
             cfg.insecure = true;
         } else if (eq(arg, "--tls-ciphers")) {
             cfg.tls_ciphers = try parseTlsCiphers(arena, try nextValue(tokens, &i));
+        } else if (eq(arg, "--tls-groups")) {
+            cfg.tls_groups = try parseTlsGroups(arena, try nextValue(tokens, &i));
         } else if (eq(arg, "--tls-cacert")) {
             cfg.tls_cacert = try nextValue(tokens, &i);
         } else if (eq(arg, "--plain") or eq(arg, "--no-tui")) {
@@ -550,7 +564,7 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
     // A TLS flag against a cleartext target would be ignored, and a run that
     // silently ignored `--tls-ciphers` would report a cleartext number as if
     // it had measured the suite.
-    if (!cfg.url.isTls() and !cfg.http3 and (cfg.tls_ciphers != null or cfg.tls_cacert != null)) {
+    if (!cfg.url.isTls() and !cfg.http3 and (cfg.tls_ciphers != null or cfg.tls_groups != null or cfg.tls_cacert != null)) {
         return error.TlsWithoutHttps;
     }
     // `-k` checks nothing, so a trust store beside it is one of the two
@@ -575,6 +589,20 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// `--tls-groups`: group names separated by ':' or ',', each at most once,
+/// in the order to offer them.
+fn parseTlsGroups(arena: Allocator, value: []const u8) ParseError![]const tlsmod.Group {
+    var offer: std.ArrayList(tlsmod.Group) = .empty;
+    var names = std.mem.tokenizeAny(u8, value, ":,");
+    while (names.next()) |name| {
+        const group = tlsmod.parseGroup(std.mem.trim(u8, name, " ")) orelse return error.InvalidTlsGroups;
+        if (std.mem.indexOfScalar(tlsmod.Group, offer.items, group) != null) return error.InvalidTlsGroups;
+        try offer.append(arena, group);
+    }
+    if (offer.items.len == 0) return error.InvalidTlsGroups;
+    return offer.toOwnedSlice(arena);
 }
 
 /// `--tls-ciphers`: IANA suite names separated by ':' (OpenSSL's and
@@ -1256,4 +1284,25 @@ test "--http3 takes any suite the TCP transports take" {
     // available over QUIC as over TCP.
     const cfg = (try parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384", "https://x/" })).config;
     try testing.expectEqualSlices(tlsmod.CipherSuite, &.{.aes_256_gcm_sha384}, cfg.tls_ciphers.?);
+}
+
+test "--tls-groups takes names in order, aliases included, and refuses repeats" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // Unset is the post-quantum default, through `tlsOptions`.
+    const default = (try parse(a, &[_][]const u8{"https://x/"})).config;
+    try testing.expectEqual(@as(?[]const tlsmod.Group, null), default.tls_groups);
+    try testing.expectEqualSlices(tlsmod.Group, &tlsmod.groups_default, default.tlsOptions().groups);
+    try testing.expectEqual(tlsmod.Group.x25519_mlkem768, default.tlsOptions().groups[0]);
+
+    const cfg = (try parse(a, &[_][]const u8{ "--tls-groups", "P-256:X25519MLKEM768", "https://x/" })).config;
+    try testing.expectEqualSlices(tlsmod.Group, &.{ .secp256r1, .x25519_mlkem768 }, cfg.tls_groups.?);
+    try testing.expectEqualSlices(tlsmod.Group, &.{ .secp256r1, .x25519_mlkem768 }, cfg.tlsOptions().groups);
+
+    try testing.expectError(error.InvalidTlsGroups, parse(a, &[_][]const u8{ "--tls-groups", "x25519:X25519", "https://x/" }));
+    try testing.expectError(error.InvalidTlsGroups, parse(a, &[_][]const u8{ "--tls-groups", "x448", "https://x/" }));
+    try testing.expectError(error.InvalidTlsGroups, parse(a, &[_][]const u8{ "--tls-groups", "", "https://x/" }));
+    try testing.expectError(error.TlsWithoutHttps, parse(a, &[_][]const u8{ "--tls-groups", "x25519", "http://x/" }));
 }

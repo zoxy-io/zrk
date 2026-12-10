@@ -2231,6 +2231,10 @@ test "a silent peer hears one ClientHello, then a CONNECTION_CLOSE after two tim
     f.params.address = silent.address;
     f.params.timeout_ns = 100 * ms;
     f.params.h3_state = f.state;
+    // A classical offer, so the ClientHello fits one datagram and "one" below
+    // is exact; the default's hybrid share takes two (see the next test).
+    const defaults: tlsmod.Options = .{};
+    f.params.tls = .init(defaults.cipher_suites, &.{.x25519});
 
     // The run ends at 150 ms: past one timeout, inside two. Nothing is
     // charged, and what reached the peer is the ClientHello alone, one
@@ -2252,4 +2256,29 @@ test "a silent peer hears one ClientHello, then a CONNECTION_CLOSE after two tim
     try testing.expectEqual(@as(u64, 1), f.counters.connect_errors);
     const given_up = try drainSilent(io, &silent);
     try testing.expectEqual(hello.first + 1, given_up.first);
+}
+
+test "the default ClientHello, with its post-quantum share, is two Initial datagrams and no more" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    const io = f.params.io;
+    const ms = std.time.ns_per_ms;
+
+    const loopback = try net.IpAddress.parse("127.0.0.1", 0);
+    var silent = try loopback.bind(io, .{ .mode = .dgram });
+    defer silent.close(io);
+    f.params.address = silent.address;
+    f.params.timeout_ns = 100 * ms;
+    f.params.h3_state = f.state;
+
+    // X25519MLKEM768's 1,216-octet share and X25519's beside it put the
+    // hello past one datagram, so the default offer costs a second one —
+    // the price of the hybrid on the wire, and nothing beyond it: no probe is
+    // due inside 150 ms, the same as above.
+    f.params.end = .{ .nanoseconds = conn.now(io).nanoseconds + 150 * ms };
+    run(&f.params);
+    try testing.expectEqual(@as(u64, 0), f.counters.connect_errors);
+    const hello = try drainSilent(io, &silent);
+    try testing.expectEqual(@as(u32, 2), hello.first);
+    try testing.expectEqual(@as(u32, 0), hello.other);
 }

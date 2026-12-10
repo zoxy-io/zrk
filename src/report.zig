@@ -429,7 +429,7 @@ pub const TimeSeries = struct {
 /// Present for every TLS run, and only for those: a cleartext run has
 /// nothing to say here, and an empty object would read as "no handshakes".
 fn writeTlsJson(w: *Io.Writer, cfg: *const cli.Config, tally: tlsmod.SessionTally) !void {
-    const offered: tlsmod.Options = if (cfg.tls_ciphers) |offer| .{ .cipher_suites = offer } else .{};
+    const offered = cfg.tlsOptions();
     try w.print("  \"tls\": {{ \"version\": \"1.3\", \"handshakes\": {d}, \"sessions\": [", .{tally.total()});
     var storage: [tlsmod.SessionTally.entries_max]tlsmod.SessionTally.Entry = undefined;
     for (tally.entries(&storage), 0..) |entry, index| {
@@ -443,6 +443,10 @@ fn writeTlsJson(w: *Io.Writer, cfg: *const cli.Config, tally: tlsmod.SessionTall
     try w.writeAll(" ], \"offered\": { \"ciphers\": [");
     for (offered.cipher_suites, 0..) |suite, index| {
         try w.print("{s} \"{s}\"", .{ if (index == 0) "" else ",", tlsmod.suiteName(suite) });
+    }
+    try w.writeAll(" ], \"groups\": [");
+    for (offered.groups, 0..) |group, index| {
+        try w.print("{s} \"{s}\"", .{ if (index == 0) "" else ",", group.name() });
     }
     try w.writeAll(" ] } },\n");
 }
@@ -1010,4 +1014,8 @@ test "writeJson reports the TLS sessions for an https run, and nothing for http"
     try testing.expectEqual(@as(usize, 2), ciphers.len);
     try testing.expectEqualStrings("TLS_CHACHA20_POLY1305_SHA256", ciphers[0].string);
     try testing.expectEqualStrings("TLS_AES_256_GCM_SHA384", ciphers[1].string);
+    // No --tls-groups: the default offer, post-quantum first.
+    const groups = tls.get("offered").?.object.get("groups").?.array.items;
+    try testing.expectEqual(tlsmod.groups_default.len, groups.len);
+    try testing.expectEqualStrings("X25519MLKEM768", groups[0].string);
 }

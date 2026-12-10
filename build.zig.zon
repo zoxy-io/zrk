@@ -45,13 +45,15 @@
         // empty nonce (Go's crypto/tls sends one after every handshake, and
         // below it every HTTPS connection to a Go server failed on its first
         // read); `Config.cipher_suites`, which `--tls-ciphers` is; RFC 9001
-        // QUIC mode, which `--http3` runs; and `ClientHandshake.negotiated()`,
-        // which the report's `tls` line reads.
+        // QUIC mode, which `--http3` runs; `ClientHandshake.negotiated()`,
+        // which the report's `tls` line reads; and X25519MLKEM768 with the
+        // embedder-chosen `groups`/`key_shares`, which `--tls-groups` and
+        // the post-quantum default are.
         //
         // A path to the local zssl branch until that branch is pushed: this
         // must become a git URL and hash before the change leaves the machine.
         .zssl = .{
-            .path = "../../../../zssl/.claude/worktrees/tls-zrk",
+            .path = "../../../../zssl/.claude/worktrees/pqc",
         },
         // QUIC, QPACK and HTTP/3 — sans-I/O, like h2 and zssl. It opens no
         // socket, reads no clock, draws no entropy and runs no TLS handshake:
