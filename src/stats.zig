@@ -182,9 +182,11 @@ pub const Fleet = struct {
             for (ts) |*state| state.deinit();
             self.allocator.free(ts);
         }
-        // Nothing to tear down per state: `h3conn.State` owns no handle and no
-        // allocation — the transport's whole memory is the block itself.
-        if (self.h3_state) |hs| self.allocator.free(hs);
+        // The same for HTTP/3, whose TLS client is the same zssl machine.
+        if (self.h3_state) |hs| {
+            for (hs) |*state| state.deinit();
+            self.allocator.free(hs);
+        }
     }
 };
 

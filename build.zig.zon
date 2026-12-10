@@ -41,17 +41,22 @@
         // are zrk's now, because zssl deliberately declines both. That trade
         // is the whole point; see src/tls.zig.
         //
-        // Pinned at the commit that accepts a session ticket with an empty
-        // nonce. Go's crypto/tls sends one after every handshake, and below
-        // it every HTTPS connection to a Go server (Caddy, Traefik, net/http)
-        // failed on its first read.
+        // Needs at least: the commit that accepts a session ticket with an
+        // empty nonce (Go's crypto/tls sends one after every handshake, and
+        // below it every HTTPS connection to a Go server failed on its first
+        // read); `Config.cipher_suites`, which `--tls-ciphers` is; RFC 9001
+        // QUIC mode, which `--http3` runs; and `ClientHandshake.negotiated()`,
+        // which the report's `tls` line reads.
+        //
+        // A path to the local zssl branch until that branch is pushed: this
+        // must become a git URL and hash before the change leaves the machine.
         .zssl = .{
             .path = "../../../../zssl/.claude/worktrees/tls-zrk",
         },
         // QUIC, QPACK and HTTP/3 — sans-I/O, like h2 and zssl. It opens no
         // socket, reads no clock, draws no entropy and runs no TLS handshake:
-        // `src/h3conn.zig` supplies all four, and `src/quic_tls.zig` is the
-        // fourth because zssl declines QUIC (see its README, "Out, for now").
+        // `src/h3conn.zig` supplies all four, the last through zssl's QUIC
+        // mode.
         //
         // Pinned at the commit that reads a frame length in any encoding:
         // below it, haproxy's DATA frames (their length padded to eight

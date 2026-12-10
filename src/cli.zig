@@ -236,7 +236,6 @@ pub const ParseError = error{
     Http3WithoutTls,
     Http3BodyTooLarge,
     InvalidTlsCiphers,
-    Http3TlsCiphers,
     TlsCacertWithInsecure,
     TlsWithoutHttps,
     ScriptViaStreams,
@@ -563,14 +562,6 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
         // or not at all, so an `http://` target is a request this transport
         // cannot answer rather than one it declines to.
         if (!cfg.url.isTls()) return error.Http3WithoutTls;
-        // HTTP/3's TLS client keys with SHA-256 alone, so of the three suites
-        // it can offer two; an offer of nothing it can speak is refused here
-        // rather than as a run of handshake failures.
-        if (cfg.tls_ciphers) |offer| {
-            for (offer) |suite| {
-                if (h3conn.offerableSuite(suite) != null) break;
-            } else return error.Http3TlsCiphers;
-        }
         // The request has to fit one `Connection.write`, because a short write
         // is a failed request rather than one this file resumes. Checked here,
         // against the real bound, so an oversized `--body` is a usage error
@@ -1256,13 +1247,13 @@ test "--tls-* flags need TLS, and --tls-cacert contradicts -k" {
     try testing.expectEqualStrings("ca.pem", cacert.tls_cacert.?);
 }
 
-test "--http3 refuses an offer of nothing its TLS client can key" {
+test "--http3 takes any suite the TCP transports take" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
-    try testing.expectError(error.Http3TlsCiphers, parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384", "https://x/" }));
-    // One suite it can key is enough; the other is left out of its hello.
-    const mixed = (try parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "https://x/" })).config;
-    try testing.expectEqual(@as(usize, 2), mixed.tls_ciphers.?.len);
+    // One TLS client serves all three transports, so AES-256-GCM is as
+    // available over QUIC as over TCP.
+    const cfg = (try parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384", "https://x/" })).config;
+    try testing.expectEqualSlices(tlsmod.CipherSuite, &.{.aes_256_gcm_sha384}, cfg.tls_ciphers.?);
 }

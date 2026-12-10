@@ -104,7 +104,7 @@ const write_buffer_bytes = 8 * 1024;
 /// 8 KiB; real chains with a 4096-bit RSA leaf and two intermediates clear
 /// that but not by much, so this is doubled from the floor rather than set at
 /// it.
-const reassembly_bytes = 16 * 1024;
+pub const reassembly_bytes = 16 * 1024;
 
 /// One whole record, which is what `handleRecord` and `sendApplicationData`
 /// both need to write into.
@@ -213,6 +213,69 @@ pub const SessionTally = struct {
         return out[0..len];
     }
 };
+
+/// The scalar zssl takes for the group a HelloRetryRequest may name.
+const RetryScalar = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
+
+/// Random bytes one handshake draws: the client random, the X25519 scalar,
+/// and a scalar for the group a HelloRetryRequest may name. That last one is
+/// drawn on every handshake and used on few: without it zssl refuses any
+/// retry, and a server that will only key on secp256r1 or secp384r1 — both
+/// of which zssl advertises — fails every handshake it could have completed
+/// in one more round trip.
+pub const entropy_bytes = 32 + 32 + @sizeOf(RetryScalar);
+
+/// Whether `host` belongs in SNI. RFC 6066 §3 does not permit an IP literal
+/// in HostName, and QUICHE (envoy's QUIC) closes a handshake that sends one
+/// with QUIC_HANDSHAKE_FAILED_INVALID_HOSTNAME.
+pub fn sendsServerName(host: []const u8) bool {
+    if (host.len == 0) return false;
+    _ = std.Io.net.IpAddress.parse(host, 0) catch return true;
+    return false;
+}
+
+/// The zssl client configuration both engines start from: TCP's in
+/// `State.handshake`, QUIC's in `h3conn`, which adds `.quic`. One function so
+/// that a `--tls-*` flag, the trust decision and the entropy layout cannot
+/// mean one thing over TCP and another over QUIC.
+///
+/// `trust.bundle == null` is `-k` (or no store): the certificate is then not
+/// looked at at all, CertificateVerify included — see `State.handshake`.
+/// Every slice is borrowed and must outlive the handshake.
+pub fn clientConfig(
+    entropy: *const [entropy_bytes]u8,
+    host: []const u8,
+    alpn: []const []const u8,
+    trust: *Trust,
+    options: *const Options,
+    reassembly: []u8,
+) zssl.ClientHandshake.Config {
+    const verifying = trust.bundle != null;
+    return .{
+        .client_random = entropy[0..32].*,
+        .x25519_private = entropy[32..64].*,
+        .retry_key_share_private = entropy[64..][0..@sizeOf(RetryScalar)].*,
+        .cipher_suites = options.cipher_suites,
+        // Sent under `-k` too: a server that needs it to pick a certificate
+        // needs it either way, and withholding it would change which endpoint
+        // is being measured.
+        .server_name = if (sendsServerName(host)) host else null,
+        .alpn_protocols = alpn,
+        .certificate_policy = if (verifying) .leaf_signature else .insecure_no_verification,
+        .chain_verifier = if (verifying) trust.verifier() else null,
+        .reassembly = reassembly,
+    };
+}
+
+/// What `client` settled, once its ServerHello was accepted.
+pub fn sessionOf(client: *const zssl.ClientHandshake) ?Session {
+    const settled = client.negotiated() orelse return null;
+    // zssl negotiates only what it advertises, and `Group` names all of
+    // that; a code point it does not name is a zssl that grew a group this
+    // file was not taught, and filing it under another would lie.
+    const group = std.enums.fromInt(Group, settled.group) orelse return null;
+    return .{ .suite = settled.suite, .group = group };
+}
 
 /// A peer alert's name (RFC 8446 §6), or null for one zssl has no name for.
 pub fn alertName(description: u8) ?[]const u8 {
@@ -332,32 +395,12 @@ pub const State = struct {
             .host = host,
         };
 
-        // The client random, the X25519 scalar, and a scalar for the group a
-        // HelloRetryRequest may name. That last one is drawn on every
-        // handshake and used on few: without it zssl refuses any retry, and
-        // a server that will only key on secp256r1 or secp384r1 — both of
-        // which zssl advertises — failed every handshake it could have
-        // completed in one more round trip.
-        const RetryScalar = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
-        var entropy: [64 + @sizeOf(RetryScalar)]u8 = undefined;
+        var entropy: [entropy_bytes]u8 = undefined;
         io.random(&entropy);
         // zssl copies the scalars into its own `Config` and wipes those at
         // `deinit`; this copy is the one it cannot reach.
         defer std.crypto.secureZero(u8, &entropy);
-        self.client = .init(&.{
-            .client_random = entropy[0..32].*,
-            .x25519_private = entropy[32..64].*,
-            .retry_key_share_private = entropy[64..].*,
-            .cipher_suites = options.cipher_suites,
-            // SNI is sent either way: a server that needs it to pick a
-            // certificate needs it under `-k` too, and withholding it would
-            // change which endpoint is being measured.
-            .server_name = host,
-            .alpn_protocols = alpn,
-            .certificate_policy = if (verifying) .leaf_signature else .insecure_no_verification,
-            .chain_verifier = if (verifying) self.trust.verifier() else null,
-            .reassembly = &self.reassembly,
-        });
+        self.client = .init(&clientConfig(&entropy, host, alpn, &self.trust, options, &self.reassembly));
         self.live = true;
 
         try self.transportWrite(self.client.start(&self.out_read));
@@ -401,12 +444,7 @@ pub const State = struct {
     /// What the last handshake settled, once its ServerHello was accepted.
     pub fn negotiated(self: *State) ?Session {
         if (!self.live) return null;
-        const settled = self.client.negotiated() orelse return null;
-        // zssl negotiates only what it advertises, and `Group` names all of
-        // that; a code point it does not name is a zssl that grew a group
-        // this file was not taught, and filing it under another would lie.
-        const group = std.enums.fromInt(Group, settled.group) orelse return null;
-        return .{ .suite = settled.suite, .group = group };
+        return sessionOf(&self.client);
     }
 
     /// The fatal alert the peer ended the last handshake with, if it sent
@@ -642,13 +680,8 @@ pub const State = struct {
 /// reason for the failure is kept here because the callback can only answer
 /// with a bool, and "which certificate error" is worth reporting.
 ///
-/// Public because it serves **both** of zrk's TLS engines. QUIC needs a
-/// handshake zssl declines to do, so `quic_tls.zig` is a second engine — but
-/// "does zrk trust this chain" is the same question with the same answer, and
-/// a second copy of it is the last thing a trust decision should have.
-/// `verifyList` is the entry point that engine reaches, and it differs from
-/// the one below only in taking the `certificate_list` octets rather than
-/// zssl's view of them.
+/// Public because both transports reach it: the TCP session below, and
+/// `h3conn`'s, which runs the same zssl client in QUIC mode.
 pub const Trust = struct {
     io: Io,
     /// null when this connection verifies nothing (`-k`, or no trust store).
@@ -658,13 +691,6 @@ pub const Trust = struct {
 
     pub fn verifier(self: *Trust) zssl.ClientHandshake.ChainVerifier {
         return .{ .context = self, .verify = Trust.verify };
-    }
-
-    /// The same decision, for a caller holding the `certificate_list` field's
-    /// octets rather than a zssl wrapper over them — which is what
-    /// `CertificateList` is, so this is the wrapper and nothing else.
-    pub fn verifyList(context: *anyopaque, list: []const u8) bool {
-        return Trust.verify(context, .init(list));
     }
 
     pub fn verify(context: *anyopaque, chain: zssl.certificate_list.CertificateList) bool {
@@ -681,7 +707,7 @@ pub const Trust = struct {
     /// the verifier recorded to tell "we refused the chain" apart from "the
     /// leaf's own signature did not check out" — zssl reports both as
     /// `BadCertificate`, and only the first is a trust decision zrk made.
-    fn classify(self: *const Trust, err: anyerror) HandshakeError {
+    pub fn classify(self: *const Trust, err: anyerror) HandshakeError {
         if (self.failed) return error.CertificateVerificationFailed;
         return switch (err) {
             error.BadCertificate, error.BadSignature => error.CertificateVerificationFailed,

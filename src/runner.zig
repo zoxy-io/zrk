@@ -149,9 +149,8 @@ pub fn run(
     // Load the system trust store once (shared, read-mostly) for HTTPS
     // with verification enabled.
     //
-    // `--http3` included: it terminates TLS through `quic_tls.zig` rather than
-    // zssl, but the trust decision is the same one — `tls.Trust` serves both
-    // engines — so the store it reads has to be loaded for both.
+    // `--http3` included: it runs the same zssl client in QUIC mode, and the
+    // same `tls.Trust` over the same store.
     //
     // `--tls-cacert` replaces it rather than adding to it; see `loadFile`.
     var ca_store: ?tlsmod.CaStore = null;

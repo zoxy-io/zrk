@@ -270,9 +270,10 @@ A Lua error stops the run, and zrk reports the file and line.
 ### TLS
 
 `https://` targets speak TLS 1.3, and only TLS 1.3: a server that cannot
-negotiate it fails the handshake. HTTP/1.1 and HTTP/2 terminate TLS through
-[zssl](https://github.com/zoxy-io/zssl); certificates are verified against the
-system store unless `-k` says otherwise.
+negotiate it fails the handshake. All three transports run the same TLS client,
+[zssl](https://github.com/zoxy-io/zssl) — HTTP/3 in its RFC 9001 QUIC mode — so
+every `--tls-*` flag means the same thing over TCP and QUIC. Certificates are
+verified against the system store unless `-k` says otherwise.
 
 The final report says what the run was measured under, one line per
 combination the handshakes settled on, so a fleet behind a balancer that split
@@ -308,9 +309,10 @@ zrk: no request completed; connecting failed: TlsHandshakeRefused (the server se
 ([#74](https://github.com/zoxy-io/zrk/issues/74)). It works, and the latency it
 reports means what every other transport's does — the coordinated-omission
 correction, `--deadline` shedding and the backlog gauge are the same code
-reading the same clock. Certificates are verified the same way too: `tls.Trust`
-builds the chain to a system anchor and matches the name for all three
-transports, so `-k/--insecure` is an opt-out here exactly as it is elsewhere.
+reading the same clock. TLS is the same too: the zssl client the TCP
+transports run, in QUIC mode, with the same trust decision, so `-k/--insecure`
+and every `--tls-*` flag mean here exactly what they mean elsewhere (see
+"TLS").
 
 Three things are worth knowing before quoting a number from it:
 

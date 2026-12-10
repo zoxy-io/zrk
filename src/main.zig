@@ -441,6 +441,7 @@ fn printNothingCompleted(io: Io, counters: connection.Counters) !void {
             break :refused std.fmt.bufPrint(&hint_buf, " (the server sent a {s} alert{s})", .{ name, why }) catch "";
         },
         error.HandshakeTimeout => " (the handshake did not finish within --timeout)",
+        error.QuicHandshakeClosed => " (the server closed the QUIC connection during the handshake)",
         error.ConnectionRefused => " (nothing is listening on that port)",
         else => "",
     };
@@ -603,7 +604,6 @@ fn printUsageError(io: Io, err: cli.ParseError) !void {
         error.Http3WithoutTls => "zrk: --http3 needs an https:// URL; QUIC has no cleartext mode\n\n",
         error.Http3BodyTooLarge => "zrk: the request is too large for --http3; its headers and --body must fit one QUIC stream write\n\n",
         error.InvalidTlsCiphers => "zrk: invalid --tls-ciphers (expected TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256, joined by ':', each at most once)\n\n",
-        error.Http3TlsCiphers => "zrk: --http3 offers only TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256; --tls-ciphers named neither\n\n",
         error.TlsCacertWithInsecure => "zrk: --tls-cacert and -k contradict each other; -k checks no certificate at all\n\n",
         error.TlsWithoutHttps => "zrk: --tls-* flags need an https:// URL\n\n",
         error.ScriptViaStreams => "zrk: -s is --streams here; run a wrk script with --script FILE\n\n",
