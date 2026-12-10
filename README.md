@@ -109,6 +109,13 @@ Options:
                             fails the connection if the server declines
       --http3               Speak HTTP/3 over QUIC (https only)
   -k, --insecure            Skip TLS certificate verification
+      --tls-ciphers <LIST>  TLS 1.3 suites to offer, in preference order:
+                            IANA names joined by ':' (default
+                            TLS_AES_128_GCM_SHA256:
+                            TLS_CHACHA20_POLY1305_SHA256:
+                            TLS_AES_256_GCM_SHA384)
+      --tls-cacert  <FILE>  Trust the PEM CA certificates in FILE instead
+                            of the system store
       --plain               Append-only output instead of a live dashboard
 
 Reporting:
@@ -154,6 +161,10 @@ zrk -c100 -d20s --closed http://127.0.0.1:8080/
 
 # HTTPS with the full latency spectrum in the final report
 zrk -c20 -d1m -R500 --latency https://api.example.com/health
+
+# HTTPS under one suite, verified against a private CA (see "TLS")
+zrk -c20 -d1m -R500 --tls-ciphers TLS_AES_256_GCM_SHA384 \
+    --tls-cacert ca.pem https://internal.example/health
 
 # POST with a body and custom headers (-b @payload.json reads a file, @- stdin)
 zrk -c10 -R100 -m POST -b '{"ping":1}' \
@@ -255,6 +266,40 @@ What is different:
   `thread.addr` is not provided.
 
 A Lua error stops the run, and zrk reports the file and line.
+
+### TLS
+
+`https://` targets speak TLS 1.3, and only TLS 1.3: a server that cannot
+negotiate it fails the handshake. HTTP/1.1 and HTTP/2 terminate TLS through
+[zssl](https://github.com/zoxy-io/zssl); certificates are verified against the
+system store unless `-k` says otherwise.
+
+The final report says what the run was measured under, one line per
+combination the handshakes settled on, so a fleet behind a balancer that split
+between two suites says so:
+
+```
+  tls 1.3: TLS_AES_128_GCM_SHA256, x25519  ·  20 handshakes
+```
+
+`--format json` carries the same as a `tls` object, alongside what was offered
+(see [docs/output.md](docs/output.md#tls-what-the-handshakes-settled)).
+
+- `--tls-ciphers` narrows or reorders the suites offered, by IANA name joined
+  with `:` — for instance `TLS_CHACHA20_POLY1305_SHA256` alone, to measure a
+  server under the suite a client without AES hardware would pick. The default
+  offers `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
+  `TLS_AES_256_GCM_SHA384`, in that order.
+- `--tls-cacert FILE` trusts the PEM certificates in `FILE` *instead of* the
+  system store — the way to verify a server behind a private CA without `-k`,
+  which skips verification and with it the verification's cost.
+
+A server that shares nothing with the offer ends the handshake with an alert,
+and zrk names it:
+
+```
+zrk: no request completed; connecting failed: TlsHandshakeRefused (the server sent a handshake_failure alert; it may share no suite or group with --tls-ciphers)
+```
 
 ### HTTP/3
 

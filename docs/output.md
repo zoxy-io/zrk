@@ -38,6 +38,26 @@ can store the raw histogram and later re-percentile it, diff two runs, or merge
 many runs into one aggregate — none of which the summarized percentiles allow.
 `zrk` can round-trip it too (`hdr.decodeBase64`), e.g. to merge prior runs.
 
+### `tls`: what the handshakes settled
+
+An `https://` run gets one more key; a cleartext run has none.
+
+```json
+  "tls": { "version": "1.3", "handshakes": 20, "sessions": [ { "cipher": "TLS_CHACHA20_POLY1305_SHA256", "group": "x25519", "handshakes": 20 } ], "offered": { "ciphers": [ "TLS_CHACHA20_POLY1305_SHA256", "TLS_AES_128_GCM_SHA256" ] } },
+```
+
+- **`handshakes`** counts the TLS handshakes that completed, reconnects
+  included, so it is the connection count only on a run that never had to
+  reconnect.
+- **`sessions`** is one entry per (cipher, group) the handshakes settled on,
+  most frequent first. More than one means the far side did not answer every
+  handshake alike — a balancer in front of differently configured servers, or a
+  server preferring its own order.
+- **`offered`** is the ClientHello's offer, in preference order: the
+  `--tls-ciphers` list, or the default.
+- **`version`** is always `1.3`; zrk speaks no other. It is there so a consumer
+  does not have to know that.
+
 ### `workload`: what a script cost
 
 A run whose `--script` defines `request()`, `response()` or `setup()` gets one

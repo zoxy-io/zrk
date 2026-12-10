@@ -58,6 +58,12 @@ pub const Counters = struct {
     /// run in which nothing succeeded can say why, instead of reporting a bare
     /// count of connect errors. See `noteConnectFailure`.
     first_connect_error: ?anyerror = null,
+    /// The fatal alert the peer refused that first connection with, when it
+    /// was a TLS handshake the peer ended. Travels with `first_connect_error`
+    /// so the two always describe the same failure.
+    first_connect_alert: ?u8 = null,
+    /// Completed TLS handshakes, by the suite and group each negotiated.
+    tls_sessions: tlsmod.SessionTally = .{},
 
     pub fn add(self: *Counters, other: Counters) void {
         self.completed += other.completed;
@@ -70,7 +76,11 @@ pub const Counters = struct {
         self.deadline_errors += other.deadline_errors;
         self.max_behind_ns = @max(self.max_behind_ns, other.max_behind_ns);
         for (&self.status_class, other.status_class) |*d, s| d.* += s;
-        if (self.first_connect_error == null) self.first_connect_error = other.first_connect_error;
+        if (self.first_connect_error == null) {
+            self.first_connect_error = other.first_connect_error;
+            self.first_connect_alert = other.first_connect_alert;
+        }
+        self.tls_sessions.add(other.tls_sessions);
     }
 
     /// Update the peak schedule-lag gauge with one send's observed lag (ns).
@@ -217,6 +227,8 @@ pub const Params = struct {
     h3_state: ?*h3conn.State = null,
     /// Shared trust store; null means verification is skipped.
     ca_store: ?*tlsmod.CaStore = null,
+    /// What the ClientHello offers (`--tls-*`), for both TLS engines.
+    tls: tlsmod.Options = .{},
     /// A workload generating each request, when the run has one. Null is the
     /// fixed request: `request`, `request_block`, `body` and `h3_request`,
     /// replayed as they are, with no generator on the path at all.
@@ -331,7 +343,7 @@ pub fn run(p: *Params) void {
             }
             const handshake_timeout_ns = deadlineBoundedTimeout(p.timeout_ns, @intCast(handshake_remaining_ns));
             tls_group.concurrent(io, watchTimer, .{ io, &stream, handshake_timeout_ns, &tls_fired }) catch {};
-            var shook: anyerror!void = ts.handshake(io, p.allocator, stream, p.host, p.insecure, p.ca_store, alpn);
+            var shook: anyerror!void = ts.handshake(io, p.allocator, stream, p.host, p.insecure, p.ca_store, alpn, &p.tls);
             tls_group.cancel(io);
             // The timer can fire as the handshake finishes, and then the socket
             // is already shut down under a session that looks fine.
@@ -341,7 +353,7 @@ pub fn run(p: *Params) void {
                 // Cut off by the run's own end: a teardown artifact.
                 if (now(io).nanoseconds >= p.end.nanoseconds) return;
                 // A failed handshake counts as a connect error; try again later.
-                noteConnectFailure(p, err);
+                noteConnectFailureAlert(p, err, ts.peerAlert());
                 io.sleep(Io.Duration.fromMilliseconds(5), .awake) catch return;
                 continue;
             };
@@ -356,6 +368,7 @@ pub fn run(p: *Params) void {
                 io.sleep(Io.Duration.fromMilliseconds(5), .awake) catch return;
                 continue;
             }
+            noteTlsSession(p, ts.negotiated());
             app_reader = ts.reader();
             app_writer = ts.writer();
         } else {
@@ -1849,12 +1862,31 @@ pub fn noteError(p: *Params, kind: ErrorKind) void {
 /// A connect error whose cause is known: counted like any other, and the
 /// first cause kept for the message a run with no successful request ends on.
 pub fn noteConnectFailure(p: *Params, reason: anyerror) void {
+    noteConnectFailureAlert(p, reason, null);
+}
+
+/// `noteConnectFailure` for a TLS handshake, carrying the fatal alert the
+/// peer ended it with, if any.
+pub fn noteConnectFailureAlert(p: *Params, reason: anyerror, alert: ?u8) void {
     if (p.stop.load(.monotonic)) return;
     lockStats(p);
-    if (p.counters.first_connect_error == null) p.counters.first_connect_error = reason;
+    if (p.counters.first_connect_error == null) {
+        p.counters.first_connect_error = reason;
+        p.counters.first_connect_alert = alert;
+    }
     p.counters.connect_errors += 1;
     unlockStats(p);
     maybePublish(p, now(p.io).nanoseconds);
+}
+
+/// A TLS handshake completed under `session`. Null — a handshake that
+/// completed without naming what it settled — is not a case either engine
+/// produces, and is counted as nothing rather than as something.
+pub fn noteTlsSession(p: *Params, session: ?tlsmod.Session) void {
+    const settled = session orelse return;
+    lockStats(p);
+    p.counters.tls_sessions.note(settled);
+    unlockStats(p);
 }
 
 /// A timed-out request (the watchdog shut the socket down): count it and, unless

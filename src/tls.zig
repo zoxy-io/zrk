@@ -59,6 +59,37 @@ pub const CaStore = struct {
         return .{ .bundle = bundle };
     }
 
+    pub const LoadFileError = error{
+        CaFileNotFound,
+        CaFileAccessDenied,
+        /// Not a PEM bundle `std.crypto.Certificate.Bundle` could read.
+        CaFileMalformed,
+        /// The file parsed and held no certificate still in date — which
+        /// `Bundle` skips rather than refuses, so without this a stale CA
+        /// would turn into a run of verification failures with no reason.
+        CaFileHasNoCertificates,
+        OutOfMemory,
+    };
+
+    /// `--tls-cacert`: trust the PEM certificates in `path` and nothing else.
+    ///
+    /// *Instead of* the system store, the way curl's `--cacert` is: a
+    /// private CA is the reason to pass one, and adding it to the system
+    /// anchors would let a public certificate for the same name through on
+    /// a run that meant to pin the private one.
+    pub fn loadFile(gpa: std.mem.Allocator, io: Io, path: []const u8) LoadFileError!CaStore {
+        var bundle: Certificate.Bundle = .empty;
+        errdefer bundle.deinit(gpa);
+        bundle.addCertsFromFilePath(gpa, io, Io.Timestamp.now(io, .real), Io.Dir.cwd(), path) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileNotFound => error.CaFileNotFound,
+            error.AccessDenied, error.PermissionDenied => error.CaFileAccessDenied,
+            else => error.CaFileMalformed,
+        };
+        if (bundle.map.count() == 0) return error.CaFileHasNoCertificates;
+        return .{ .bundle = bundle };
+    }
+
     pub fn deinit(self: *CaStore, gpa: std.mem.Allocator) void {
         self.bundle.deinit(gpa);
     }
@@ -79,12 +110,127 @@ const reassembly_bytes = 16 * 1024;
 /// both need to write into.
 const out_bytes = zssl.ClientHandshake.out_bytes_min;
 
+pub const CipherSuite = zssl.cipher_suite.CipherSuite;
+
+/// What the ClientHello offers: the `--tls-*` flags, resolved. Shared by
+/// both engines, so a flag means the same thing over TCP and QUIC.
+pub const Options = struct {
+    /// In preference order, each at most once (zssl asserts both).
+    cipher_suites: []const CipherSuite = &zssl.cipher_suite.offer_default,
+};
+
+/// A suite's IANA name (RFC 8446 §B.4): how `--tls-ciphers` takes it, and
+/// how the report prints it, so the one can be pasted into the other.
+pub fn suiteName(suite: CipherSuite) []const u8 {
+    return switch (suite) {
+        .aes_128_gcm_sha256 => "TLS_AES_128_GCM_SHA256",
+        .aes_256_gcm_sha384 => "TLS_AES_256_GCM_SHA384",
+        .chacha20_poly1305_sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+    };
+}
+
+/// The suite `name` spells, in any case, or null.
+pub fn parseSuite(name: []const u8) ?CipherSuite {
+    for (std.enums.values(CipherSuite)) |suite| {
+        if (std.ascii.eqlIgnoreCase(name, suiteName(suite))) return suite;
+    }
+    return null;
+}
+
+/// The key-exchange groups zssl can negotiate (RFC 8446 §4.2.7), by wire
+/// code point.
+pub const Group = enum(u16) {
+    x25519 = 0x001d,
+    secp256r1 = 0x0017,
+    secp384r1 = 0x0018,
+
+    /// The IANA registry's spelling, which OpenSSL's `-groups` also takes.
+    pub fn name(group: Group) []const u8 {
+        return switch (group) {
+            .x25519 => "x25519",
+            .secp256r1 => "secp256r1",
+            .secp384r1 => "secp384r1",
+        };
+    }
+};
+
+/// What one handshake settled. No version: both engines speak TLS 1.3 and
+/// nothing else, so the report states it rather than counting it.
+pub const Session = struct {
+    suite: CipherSuite,
+    group: Group,
+};
+
+/// Completed handshakes, counted by what they negotiated.
+///
+/// A count per combination rather than the first one seen: connections
+/// behind a load balancer do not have to agree, and a fleet that split
+/// between two suites is exactly what a single "negotiated X" line would
+/// hide. Fixed-size, so it merges and snapshots like the other counters.
+pub const SessionTally = struct {
+    counts: std.EnumArray(CipherSuite, std.EnumArray(Group, u64)) = .initFill(.initFill(0)),
+
+    pub fn note(self: *SessionTally, session: Session) void {
+        self.counts.getPtr(session.suite).getPtr(session.group).* += 1;
+    }
+
+    pub fn add(self: *SessionTally, other: SessionTally) void {
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| {
+                self.counts.getPtr(suite).getPtr(group).* += other.counts.get(suite).get(group);
+            }
+        }
+    }
+
+    pub fn total(self: *const SessionTally) u64 {
+        var sum: u64 = 0;
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| sum += self.counts.get(suite).get(group);
+        }
+        return sum;
+    }
+
+    pub const Entry = struct { session: Session, handshakes: u64 };
+    pub const entries_max = std.enums.values(CipherSuite).len * std.enums.values(Group).len;
+
+    /// The combinations that occurred, most frequent first, written into
+    /// `out`. Ties keep enum order, so two runs that agree print alike.
+    pub fn entries(self: *const SessionTally, out: *[entries_max]Entry) []Entry {
+        var len: usize = 0;
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| {
+                const handshakes = self.counts.get(suite).get(group);
+                if (handshakes == 0) continue;
+                out[len] = .{ .session = .{ .suite = suite, .group = group }, .handshakes = handshakes };
+                len += 1;
+            }
+        }
+        std.sort.insertion(Entry, out[0..len], {}, struct {
+            fn moreFrequent(_: void, a: Entry, b: Entry) bool {
+                return a.handshakes > b.handshakes;
+            }
+        }.moreFrequent);
+        return out[0..len];
+    }
+};
+
+/// A peer alert's name (RFC 8446 §6), or null for one zssl has no name for.
+pub fn alertName(description: u8) ?[]const u8 {
+    const named = std.enums.fromInt(zssl.alert.Description, description) orelse return null;
+    return @tagName(named);
+}
+
 pub const HandshakeError = error{
     /// The chain did not build to a trusted anchor, the name did not match,
     /// or the leaf's own signature did not check out.
     CertificateVerificationFailed,
     /// The peer's bytes were not a TLS 1.3 handshake we could complete.
     TlsHandshakeFailed,
+    /// The peer ended the handshake with a fatal alert; `peerAlert` says
+    /// which. Kept apart from `TlsHandshakeFailed` because a narrowed
+    /// `--tls-*` offer the server shares nothing with lands here, and the
+    /// alert is the only place that says so.
+    TlsHandshakeRefused,
     /// The socket failed, or the peer went away mid-handshake.
     TransportFailed,
     /// A record or flight larger than the buffers sized for it.
@@ -163,6 +309,7 @@ pub const State = struct {
         insecure: bool,
         ca: ?*CaStore,
         alpn: []const []const u8,
+        options: *const Options,
     ) HandshakeError!void {
         _ = gpa;
         // Reconnects land here on a state that still owns the last session.
@@ -185,11 +332,23 @@ pub const State = struct {
             .host = host,
         };
 
-        var entropy: [64]u8 = undefined;
+        // The client random, the X25519 scalar, and a scalar for the group a
+        // HelloRetryRequest may name. That last one is drawn on every
+        // handshake and used on few: without it zssl refuses any retry, and
+        // a server that will only key on secp256r1 or secp384r1 — both of
+        // which zssl advertises — failed every handshake it could have
+        // completed in one more round trip.
+        const RetryScalar = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
+        var entropy: [64 + @sizeOf(RetryScalar)]u8 = undefined;
         io.random(&entropy);
+        // zssl copies the scalars into its own `Config` and wipes those at
+        // `deinit`; this copy is the one it cannot reach.
+        defer std.crypto.secureZero(u8, &entropy);
         self.client = .init(&.{
             .client_random = entropy[0..32].*,
             .x25519_private = entropy[32..64].*,
+            .retry_key_share_private = entropy[64..].*,
+            .cipher_suites = options.cipher_suites,
             // SNI is sent either way: a server that needs it to pick a
             // certificate needs it under `-k` too, and withholding it would
             // change which endpoint is being measured.
@@ -237,6 +396,24 @@ pub const State = struct {
     /// meet, and a load generator should report it rather than crash on it.
     pub fn negotiatedAlpn(self: *State) ?[]const u8 {
         return self.client.alpnSelected();
+    }
+
+    /// What the last handshake settled, once its ServerHello was accepted.
+    pub fn negotiated(self: *State) ?Session {
+        if (!self.live) return null;
+        const settled = self.client.negotiated() orelse return null;
+        // zssl negotiates only what it advertises, and `Group` names all of
+        // that; a code point it does not name is a zssl that grew a group
+        // this file was not taught, and filing it under another would lie.
+        const group = std.enums.fromInt(Group, settled.group) orelse return null;
+        return .{ .suite = settled.suite, .group = group };
+    }
+
+    /// The fatal alert the peer ended the last handshake with, if it sent
+    /// one: the wire byte, for `alertName`.
+    pub fn peerAlert(self: *State) ?u8 {
+        if (!self.live) return null;
+        return self.client.peer_alert_description;
     }
 
     pub fn reader(self: *State) *Io.Reader {
@@ -509,6 +686,7 @@ pub const Trust = struct {
         return switch (err) {
             error.BadCertificate, error.BadSignature => error.CertificateVerificationFailed,
             error.BufferOverflow => error.HandshakeTooLarge,
+            error.PeerAlert => error.TlsHandshakeRefused,
             else => error.TlsHandshakeFailed,
         };
     }
@@ -831,3 +1009,41 @@ test "verifyChain rejects a malformed chain rather than trusting it" {
 /// then sees the mismatch through `negotiatedAlpn` and can report it.
 pub const alpn_http1: []const []const u8 = &.{"http/1.1"};
 pub const alpn_http2: []const []const u8 = &.{ "h2", "http/1.1" };
+
+test "parseSuite takes the IANA names in any case, and nothing else" {
+    for (std.enums.values(CipherSuite)) |suite| {
+        try std.testing.expectEqual(suite, parseSuite(suiteName(suite)).?);
+    }
+    try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, parseSuite("tls_aes_256_gcm_sha384").?);
+    // OpenSSL's TLS 1.2 spellings name no TLS 1.3 suite.
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite("ECDHE-RSA-AES128-GCM-SHA256"));
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite("TLS_AES_128_GCM"));
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite(""));
+}
+
+test "SessionTally merges per combination and lists the most frequent first" {
+    var left: SessionTally = .{};
+    var right: SessionTally = .{};
+    left.note(.{ .suite = .aes_128_gcm_sha256, .group = .x25519 });
+    right.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp384r1 });
+    right.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp384r1 });
+    left.add(right);
+    try std.testing.expectEqual(@as(u64, 3), left.total());
+
+    var storage: [SessionTally.entries_max]SessionTally.Entry = undefined;
+    const listed = left.entries(&storage);
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, listed[0].session.suite);
+    try std.testing.expectEqual(Group.secp384r1, listed[0].session.group);
+    try std.testing.expectEqual(@as(u64, 2), listed[0].handshakes);
+    try std.testing.expectEqual(CipherSuite.aes_128_gcm_sha256, listed[1].session.suite);
+
+    const empty: SessionTally = .{};
+    try std.testing.expectEqual(@as(usize, 0), empty.entries(&storage).len);
+}
+
+test "alertName names the alerts zssl knows and declines the rest" {
+    try std.testing.expectEqualStrings("handshake_failure", alertName(40).?);
+    try std.testing.expectEqualStrings("protocol_version", alertName(70).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), alertName(255));
+}

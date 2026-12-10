@@ -258,11 +258,15 @@ fn reconnectPause(timeout_ns: u64, draw: u64) Io.Duration {
 /// which is the churn `--deadline-abort` is off by default to avoid.
 const progress_bound_multiple: u64 = 2;
 
-/// The two SHA-256 suites `quic_tls.zig` can negotiate, in preference order.
-const offered_suites = [_]quic_tls.CipherSuite{
-    .aes_128_gcm_sha256,
-    .chacha20_poly1305_sha256,
-};
+/// The suite `quic_tls.zig` can offer for one of zssl's, or null: its key
+/// schedule is SHA-256 alone, so AES-256-GCM is not among them.
+pub fn offerableSuite(suite: tlsmod.CipherSuite) ?quic_tls.CipherSuite {
+    return switch (suite) {
+        .aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+        .chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+        .aes_256_gcm_sha384 => null,
+    };
+}
 
 /// RFC 9000 §2.1: client-initiated unidirectional streams are 2, 6, 10. Fixed
 /// rather than allocated, because there are exactly three and their order is
@@ -330,6 +334,8 @@ pub const State = struct {
     connection: Connection = undefined,
     http3: Http3 = undefined,
     client: quic_tls.Client = undefined,
+    /// The suites `client` offers; it keeps the slice, so it lives here.
+    offer: [2]quic_tls.CipherSuite = undefined,
 
     slots: [requests_max]Slot = @splat(.{}),
     /// Streams the connection has reported data on, so a pass can drain each
@@ -899,7 +905,17 @@ fn begin(p: *conn.Params, state: *State) bool {
         .server_name = p.host,
         .alpn = "h3",
         .transport_parameters = parameters[0..parameters_len],
-        .offer = &offered_suites,
+        .offer = offer: {
+            // `--tls-ciphers` in its order, less what this engine cannot key.
+            // `cli` refuses an offer this leaves empty.
+            var len: usize = 0;
+            for (p.tls.cipher_suites) |suite| {
+                const offerable = offerableSuite(suite) orelse continue;
+                state.offer[len] = offerable;
+                len += 1;
+            }
+            break :offer state.offer[0..len];
+        },
         .random = seed[0..32].*,
         .key_seed = seed[32..64].*,
         // Null only when there is nothing to check against, which is what
@@ -970,6 +986,15 @@ fn pumpCrypto(p: *conn.Params, state: *State) bool {
             failHandshakeOrRead(p, state);
             return false;
         };
+        // Our Finished is out, so the server's verified: the handshake
+        // completed, under the one group this engine offers.
+        conn.noteTlsSession(p, .{
+            .suite = switch (state.client.suite) {
+                .aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+                .chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+            },
+            .group = .x25519,
+        });
     }
     return true;
 }

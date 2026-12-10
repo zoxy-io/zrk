@@ -3,6 +3,7 @@ const zio = @import("zio");
 const Io = std.Io;
 
 const cli = @import("cli.zig");
+const tlsmod = @import("tls.zig");
 const connection = @import("connection.zig");
 const h3conn = @import("h3conn.zig");
 const runner = @import("runner.zig");
@@ -402,6 +403,7 @@ fn printBodyError(io: Io, path: []const u8, err: anyerror) !void {
 
 fn printNothingCompleted(io: Io, counters: connection.Counters) !void {
     var buf: [512]u8 = undefined;
+    var hint_buf: [160]u8 = undefined;
     // The connect failure is the reason only when connecting is all that
     // failed; one early refusal followed by a run of timeouts is a run of
     // timeouts.
@@ -425,6 +427,19 @@ fn printNothingCompleted(io: Io, counters: connection.Counters) !void {
         error.CertificateMalformed,
         => " (-k skips certificate verification)",
         error.AlpnH2Declined => " (the server does not speak HTTP/2 over TLS; drop --http2)",
+        error.TlsHandshakeRefused => refused: {
+            const alert = counters.first_connect_alert orelse break :refused "";
+            // zssl names only the alerts it sends itself; 71 is not one.
+            const name = if (alert == 71) "insufficient_security" else tlsmod.alertName(alert) orelse
+                break :refused std.fmt.bufPrint(&hint_buf, " (the server sent alert {d})", .{alert}) catch "";
+            // handshake_failure and insufficient_security are what RFC 8446
+            // §4.1.1 has a server send when it shares no suite or group with
+            // the hello — which, with a narrowed offer, is the first thing
+            // to check.
+            const no_overlap = alert == 40 or alert == 71;
+            const why: []const u8 = if (no_overlap) "; it may share no suite or group with --tls-ciphers" else "";
+            break :refused std.fmt.bufPrint(&hint_buf, " (the server sent a {s} alert{s})", .{ name, why }) catch "";
+        },
         error.HandshakeTimeout => " (the handshake did not finish within --timeout)",
         error.ConnectionRefused => " (nothing is listening on that port)",
         else => "",
@@ -529,6 +544,10 @@ fn printRunError(io: Io, err: anyerror) !void {
             .{@errorName(err)},
         ) catch "zrk: could not resolve the target host\n",
         error.NoConnectionsLaunched => "zrk: could not launch any connections\n",
+        error.CaFileNotFound => "zrk: --tls-cacert: no such file\n",
+        error.CaFileAccessDenied => "zrk: --tls-cacert: permission denied\n",
+        error.CaFileMalformed => "zrk: --tls-cacert: not a PEM certificate bundle\n",
+        error.CaFileHasNoCertificates => "zrk: --tls-cacert: no certificate in the file is currently valid\n",
         // The run was cut short, so there is no full-duration sample to report.
         // Say so and exit nonzero rather than emitting a report that looks
         // complete but covers a fraction of --duration.
@@ -583,6 +602,10 @@ fn printUsageError(io: Io, err: cli.ParseError) !void {
         error.Http3WithHttp2 => "zrk: --http3 and --http2 are different transports; run them separately\n\n",
         error.Http3WithoutTls => "zrk: --http3 needs an https:// URL; QUIC has no cleartext mode\n\n",
         error.Http3BodyTooLarge => "zrk: the request is too large for --http3; its headers and --body must fit one QUIC stream write\n\n",
+        error.InvalidTlsCiphers => "zrk: invalid --tls-ciphers (expected TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 or TLS_CHACHA20_POLY1305_SHA256, joined by ':', each at most once)\n\n",
+        error.Http3TlsCiphers => "zrk: --http3 offers only TLS_AES_128_GCM_SHA256 and TLS_CHACHA20_POLY1305_SHA256; --tls-ciphers named neither\n\n",
+        error.TlsCacertWithInsecure => "zrk: --tls-cacert and -k contradict each other; -k checks no certificate at all\n\n",
+        error.TlsWithoutHttps => "zrk: --tls-* flags need an https:// URL\n\n",
         error.ScriptViaStreams => "zrk: -s is --streams here; run a wrk script with --script FILE\n\n",
         error.UnexpectedArgument => "zrk: unexpected argument after the URL; only a --script takes arguments there\n\n",
         error.OutOfMemory => "zrk: out of memory\n\n",

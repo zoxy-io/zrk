@@ -46,8 +46,7 @@
         // it every HTTPS connection to a Go server (Caddy, Traefik, net/http)
         // failed on its first read.
         .zssl = .{
-            .url = "git+https://github.com/zoxy-io/zssl#827c7e5002aef45cc2a14f99200bdf288f4a0f0c",
-            .hash = "zssl-0.0.1-5ocyiJXbEACoixJ3negjZSa8wikXraZUW4VPpKKa_5bO",
+            .path = "../../../../zssl/.claude/worktrees/tls-zrk",
         },
         // QUIC, QPACK and HTTP/3 — sans-I/O, like h2 and zssl. It opens no
         // socket, reads no clock, draws no entropy and runs no TLS handshake:

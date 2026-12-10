@@ -12,6 +12,7 @@ const Allocator = std.mem.Allocator;
 // is rather than restated here.
 const connection = @import("connection.zig");
 const h3conn = @import("h3conn.zig");
+const tlsmod = @import("tls.zig");
 const workload = @import("workload.zig");
 
 /// zrk version string, surfaced by `--version` and embedded in JSON reports.
@@ -146,6 +147,13 @@ pub const Config = struct {
     streams: u32 = 1,
     /// Skip TLS certificate verification.
     insecure: bool = false,
+    /// `--tls-ciphers`: the TLS 1.3 suites to offer, in preference order.
+    /// Null offers zssl's default — AES-128-GCM, ChaCha20-Poly1305,
+    /// AES-256-GCM — which is also what every run offered before the flag.
+    tls_ciphers: ?[]const tlsmod.CipherSuite = null,
+    /// `--tls-cacert`: a PEM file of CA certificates to trust instead of the
+    /// system store.
+    tls_cacert: ?[]const u8 = null,
     /// Emit append-only text lines instead of a redrawing TUI (for CI/pipes).
     plain: bool = false,
 
@@ -227,6 +235,10 @@ pub const ParseError = error{
     Http3WithHttp2,
     Http3WithoutTls,
     Http3BodyTooLarge,
+    InvalidTlsCiphers,
+    Http3TlsCiphers,
+    TlsCacertWithInsecure,
+    TlsWithoutHttps,
     ScriptViaStreams,
     UnexpectedArgument,
     OutOfMemory,
@@ -302,6 +314,13 @@ pub const usage =
     \\                            fails the connection if the server declines
     \\      --http3               Speak HTTP/3 over QUIC (https only)
     \\  -k, --insecure            Skip TLS certificate verification
+    \\      --tls-ciphers <LIST>  TLS 1.3 suites to offer, in preference order:
+    \\                            IANA names joined by ':' (default
+    \\                            TLS_AES_128_GCM_SHA256:
+    \\                            TLS_CHACHA20_POLY1305_SHA256:
+    \\                            TLS_AES_256_GCM_SHA384)
+    \\      --tls-cacert  <FILE>  Trust the PEM CA certificates in FILE instead
+    \\                            of the system store
     \\      --plain               Append-only output instead of a live dashboard
     \\
     \\Reporting:
@@ -391,6 +410,10 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
             cfg.http3 = true;
         } else if (eq(arg, "-k") or eq(arg, "--insecure")) {
             cfg.insecure = true;
+        } else if (eq(arg, "--tls-ciphers")) {
+            cfg.tls_ciphers = try parseTlsCiphers(arena, try nextValue(tokens, &i));
+        } else if (eq(arg, "--tls-cacert")) {
+            cfg.tls_cacert = try nextValue(tokens, &i);
         } else if (eq(arg, "--plain") or eq(arg, "--no-tui")) {
             cfg.plain = true;
         } else if (eq(arg, "--closed")) {
@@ -525,11 +548,29 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
         for (extra.items) |arg| if (arg.len > 0) return error.UnexpectedArgument;
     }
 
+    // A TLS flag against a cleartext target would be ignored, and a run that
+    // silently ignored `--tls-ciphers` would report a cleartext number as if
+    // it had measured the suite.
+    if (!cfg.url.isTls() and !cfg.http3 and (cfg.tls_ciphers != null or cfg.tls_cacert != null)) {
+        return error.TlsWithoutHttps;
+    }
+    // `-k` checks nothing, so a trust store beside it is one of the two
+    // flags not meaning what it says.
+    if (cfg.insecure and cfg.tls_cacert != null) return error.TlsCacertWithInsecure;
+
     if (cfg.http3) {
         // QUIC has no cleartext mode: RFC 9114 §3.1 reaches an origin over TLS
         // or not at all, so an `http://` target is a request this transport
         // cannot answer rather than one it declines to.
         if (!cfg.url.isTls()) return error.Http3WithoutTls;
+        // HTTP/3's TLS client keys with SHA-256 alone, so of the three suites
+        // it can offer two; an offer of nothing it can speak is refused here
+        // rather than as a run of handshake failures.
+        if (cfg.tls_ciphers) |offer| {
+            for (offer) |suite| {
+                if (h3conn.offerableSuite(suite) != null) break;
+            } else return error.Http3TlsCiphers;
+        }
         // The request has to fit one `Connection.write`, because a short write
         // is a failed request rather than one this file resumes. Checked here,
         // against the real bound, so an oversized `--body` is a usage error
@@ -543,6 +584,22 @@ pub fn parse(arena: Allocator, args: []const []const u8) ParseError!Parsed {
 
 fn eq(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, a, b);
+}
+
+/// `--tls-ciphers`: IANA suite names separated by ':' (OpenSSL's and
+/// curl's separator) or ',', each at most once, in the order to offer them.
+fn parseTlsCiphers(arena: Allocator, value: []const u8) ParseError![]const tlsmod.CipherSuite {
+    var offer: std.ArrayList(tlsmod.CipherSuite) = .empty;
+    var names = std.mem.tokenizeAny(u8, value, ":,");
+    while (names.next()) |name| {
+        const suite = tlsmod.parseSuite(std.mem.trim(u8, name, " ")) orelse return error.InvalidTlsCiphers;
+        // zssl asserts each suite appears once: a repeat is a typo to
+        // report, not an assertion to trip.
+        if (std.mem.indexOfScalar(tlsmod.CipherSuite, offer.items, suite) != null) return error.InvalidTlsCiphers;
+        try offer.append(arena, suite);
+    }
+    if (offer.items.len == 0) return error.InvalidTlsCiphers;
+    return offer.toOwnedSlice(arena);
 }
 
 fn nextValue(args: []const []const u8, i: *usize) ParseError![]const u8 {
@@ -1163,4 +1220,49 @@ test "--script takes the arguments after the URL, wrk-style" {
     // wrk's `-s` habit, named rather than reported as a bad number.
     try testing.expectError(error.ScriptViaStreams, parse(a, &[_][]const u8{ "-s", "post.lua", "http://x/" }));
     try testing.expectError(error.InvalidNumber, parse(a, &[_][]const u8{ "-s", "x", "http://x/" }));
+}
+
+test "--tls-ciphers takes IANA names in order, and refuses what zssl would assert on" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const default = (try parse(a, &[_][]const u8{"https://x/"})).config;
+    try testing.expectEqual(@as(?[]const tlsmod.CipherSuite, null), default.tls_ciphers);
+
+    // Order is the offer's order, and either separator works.
+    const cfg = (try parse(a, &[_][]const u8{ "--tls-ciphers", "TLS_AES_256_GCM_SHA384:tls_chacha20_poly1305_sha256", "https://x/" })).config;
+    try testing.expectEqualSlices(tlsmod.CipherSuite, &.{ .aes_256_gcm_sha384, .chacha20_poly1305_sha256 }, cfg.tls_ciphers.?);
+    const commas = (try parse(a, &[_][]const u8{ "--tls-ciphers", "TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384", "https://x/" })).config;
+    try testing.expectEqualSlices(tlsmod.CipherSuite, &.{ .aes_128_gcm_sha256, .aes_256_gcm_sha384 }, commas.tls_ciphers.?);
+
+    // zssl asserts a non-empty offer with no repeats; both are usage errors.
+    try testing.expectError(error.InvalidTlsCiphers, parse(a, &[_][]const u8{ "--tls-ciphers", "TLS_AES_128_GCM_SHA256:TLS_AES_128_GCM_SHA256", "https://x/" }));
+    try testing.expectError(error.InvalidTlsCiphers, parse(a, &[_][]const u8{ "--tls-ciphers", ":", "https://x/" }));
+    // A TLS 1.2 suite is not one this client can offer.
+    try testing.expectError(error.InvalidTlsCiphers, parse(a, &[_][]const u8{ "--tls-ciphers", "ECDHE-RSA-AES128-GCM-SHA256", "https://x/" }));
+    try testing.expectError(error.MissingValue, parse(a, &[_][]const u8{ "https://x/", "--tls-ciphers" }));
+}
+
+test "--tls-* flags need TLS, and --tls-cacert contradicts -k" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try testing.expectError(error.TlsWithoutHttps, parse(a, &[_][]const u8{ "--tls-ciphers", "TLS_AES_128_GCM_SHA256", "http://x/" }));
+    try testing.expectError(error.TlsWithoutHttps, parse(a, &[_][]const u8{ "--tls-cacert", "ca.pem", "http://x/" }));
+    try testing.expectError(error.TlsCacertWithInsecure, parse(a, &[_][]const u8{ "-k", "--tls-cacert", "ca.pem", "https://x/" }));
+    const cacert = (try parse(a, &[_][]const u8{ "--tls-cacert", "ca.pem", "https://x/" })).config;
+    try testing.expectEqualStrings("ca.pem", cacert.tls_cacert.?);
+}
+
+test "--http3 refuses an offer of nothing its TLS client can key" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    try testing.expectError(error.Http3TlsCiphers, parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384", "https://x/" }));
+    // One suite it can key is enough; the other is left out of its hello.
+    const mixed = (try parse(a, &[_][]const u8{ "--http3", "--tls-ciphers", "TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256", "https://x/" })).config;
+    try testing.expectEqual(@as(usize, 2), mixed.tls_ciphers.?.len);
 }
