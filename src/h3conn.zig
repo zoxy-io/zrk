@@ -356,8 +356,12 @@ pub const State = struct {
     /// `begin`, which is what `client_live` tracks.
     client: zssl.ClientHandshake = undefined,
     client_live: bool = false,
-    /// zssl's reassembly space: the server's largest handshake message.
-    reassembly: [tlsmod.reassembly_bytes]u8 = undefined,
+    /// zssl's reassembly space: the server's largest handshake message, plus
+    /// one feed's worth. zssl's push fails when what it already holds of a
+    /// message and the new chunk overflow the buffer together, so without
+    /// the margin a Certificate message within a chunk of the limit could be
+    /// refused as too large depending on how its bytes happened to arrive.
+    reassembly: [tlsmod.reassembly_bytes + crypto_feed_octets]u8 = undefined,
     /// Where zssl writes our Finished flight.
     crypto_out: [zssl.ClientHandshake.quic_out_bytes_min]u8 = undefined,
     /// Our transport parameters. Here rather than on `begin`'s frame because
@@ -2051,6 +2055,9 @@ const Fixture = struct {
     fn destroy(self: *Fixture) void {
         self.histogram.deinit();
         self.rt.deinit();
+        // A test that ran `begin` left a zssl client holding libcrypto state,
+        // which `testing.allocator` cannot see leak.
+        self.state.deinit();
         testing.allocator.destroy(self.state);
         testing.allocator.destroy(self);
     }
