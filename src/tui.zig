@@ -334,7 +334,7 @@ pub const Dashboard = struct {
         // lives alone in the left gutter (above the pXX labels) so its widening
         // never shifts the stats. Rates on the first line; transfer alone on
         // the second (its width wiggles as units climb); status-class counters
-        // on the third.
+        // on the third. An https target adds a fourth, the lock row.
         //
         // A blinking red "recording" dot leads the clock while the run is live;
         // it toggles on a ~1s wall-clock phase (rather than the SGR blink
@@ -397,6 +397,17 @@ pub const Dashboard = struct {
         try padTo(w, stat_col);
         try self.segLine(w, cls_buf[0..ncls]);
         lines += 1;
+
+        // What the latencies below were measured under: a post-quantum key
+        // exchange is a real share of a handshake's cost, and in a terminal
+        // the panel is the run's whole record, so the suite and group belong
+        // on it, not only in the plain summary. The row is drawn from the
+        // first frame, before any handshake lands, so the panel never grows.
+        if (self.cfg.url.isTls()) {
+            try padTo(w, stat_col);
+            try self.tlsRow(w, &c.tls_sessions, self.term_cols -| 1 -| stat_col);
+            lines += 1;
+        }
 
         const errs = c.socketErrors();
         if (errs > 0 or c.status_errors > 0) {
@@ -661,6 +672,46 @@ pub const Dashboard = struct {
         try w.print("{s}{s}{s}\n", .{ k.dim, buf[0..width], k.reset });
     }
 
+    /// The lock row: the suite and group most handshakes settled on, and how
+    /// many other combinations the fleet saw (a balancer in front of servers
+    /// configured differently splits it), in at most `width` columns. Pieces
+    /// are shed until it fits — the version label, then the count of others —
+    /// and what still overflows is cut: a row that wraps desyncs the repaint.
+    fn tlsRow(self: *Dashboard, w: *Io.Writer, tally: *const tlsmod.SessionTally, width: usize) !void {
+        const k = self.colors;
+        var storage: [tlsmod.SessionTally.entries_max]tlsmod.SessionTally.Entry = undefined;
+        const entries = tally.entries(&storage);
+
+        var text_buf: [64]u8 = undefined;
+        const text: []const u8 = if (entries.len == 0)
+            "no handshake yet"
+        else
+            std.fmt.bufPrint(&text_buf, "{s} · {s}", .{
+                tlsmod.suiteName(entries[0].session.suite),
+                entries[0].session.group.name(),
+            }) catch unreachable; // the longest suite and group names fit
+        var more_buf: [24]u8 = undefined;
+        const more: []const u8 = if (entries.len > 1)
+            std.fmt.bufPrint(&more_buf, "   +{d} more", .{entries.len - 1}) catch unreachable
+        else
+            "";
+
+        const lock = "🔒 "; // the emoji is two columns wide
+        const lock_cols = 3;
+        const label = "tls 1.3 ";
+        if (width < lock_cols) return w.writeAll("\n");
+        const room = width - lock_cols;
+        const text_cols = columns(text);
+        const show_label = label.len + text_cols + more.len <= room;
+        const show_more = text_cols + more.len <= room;
+        try w.writeAll(lock);
+        if (show_label) try w.print("{s}{s}{s}", .{ k.dim, label, k.reset });
+        const tint = if (entries.len == 0) k.dim else "";
+        try w.print("{s}{s}{s}", .{ tint, cutColumns(text, room), k.reset });
+        if (show_more) try w.print("{s}{s}{s}", .{ k.dim, more, k.reset });
+        try w.writeAll("\n");
+    }
+
     fn segLine(self: *Dashboard, w: *Io.Writer, segs: []const Seg) !void {
         const k = self.colors;
         for (segs, 0..) |s, i| {
@@ -842,6 +893,23 @@ pub const Dashboard = struct {
         }
     }
 };
+
+/// Terminal columns `text` takes, for text whose every code point is one
+/// column wide (ASCII and the panel's `·`).
+fn columns(text: []const u8) usize {
+    return std.unicode.utf8CountCodepoints(text) catch text.len;
+}
+
+/// The longest prefix of `text` that fits in `cols` columns, cut on a code
+/// point boundary; the same one-column-per-code-point assumption as `columns`.
+fn cutColumns(text: []const u8, cols: usize) []const u8 {
+    var it = (std.unicode.Utf8View.init(text) catch return text[0..@min(text.len, cols)]).iterator();
+    var n: usize = 0;
+    while (n < cols) : (n += 1) {
+        if (it.nextCodepointSlice() == null) break;
+    }
+    return text[0..it.i];
+}
 
 fn padTo(w: *Io.Writer, n: usize) !void {
     var i: usize = 0;
@@ -1091,6 +1159,107 @@ test "a requested stop shows on the panel without breaking its line accounting" 
     try testing.expect(std.mem.indexOf(u8, final_out.written(), "✕") != null);
     try testing.expect(std.mem.indexOf(u8, final_out.written(), "signal again") == null);
     try testing.expect(std.mem.indexOf(u8, final_out.written(), "stopped early") != null);
+}
+
+/// The panel line holding the lock, and how many terminal columns it takes:
+/// one per code point, plus one more for the two-column emoji.
+fn lockLine(panel: []const u8) ?struct { text: []const u8, cols: usize } {
+    var it = std.mem.splitScalar(u8, panel, '\n');
+    while (it.next()) |row| {
+        if (std.mem.indexOf(u8, row, "🔒") == null) continue;
+        return .{ .text = row, .cols = (std.unicode.utf8CountCodepoints(row) catch unreachable) + 1 };
+    }
+    return null;
+}
+
+test "an https panel carries a lock row from the first frame, naming the commonest suite and group" {
+    var rt = try zio.Runtime.init(testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    const cfg = cli.Config{ .url = try cli.parseUrl("https://127.0.0.1/") };
+    var dash_buf: [64]u8 = undefined;
+    var dash = Dashboard.init(io, &cfg, .empty, &dash_buf);
+    dash.colors = .{};
+    dash.term_cols = 120;
+
+    var snap: stats.Snapshot = .{ .hist = try stats.newHistogram(testing.allocator), .counters = .{} };
+    defer snap.deinit();
+    snap.hist.record(1000);
+    const win: Dashboard.Window = .{ .rate = 100, .bps = 1000, .seconds = 1.0, .at_s = 1.0 };
+
+    // Before any handshake lands the row is already there, so the panel does
+    // not grow a line under the reader when the first one does.
+    var connecting = Io.Writer.Allocating.init(testing.allocator);
+    defer connecting.deinit();
+    const before = try dash.drawPanel(&connecting.writer, &snap, win, 1.0, 30.0, false);
+    try testing.expectEqual(std.mem.count(u8, connecting.written(), "\n"), before);
+    try testing.expectEqualStrings("🔒 tls 1.3 no handshake yet", std.mem.trimStart(u8, lockLine(connecting.written()).?.text, " "));
+
+    // The commonest combination leads whichever was noted first, and the
+    // fleet's split is counted rather than hidden.
+    snap.counters.tls_sessions.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp256r1 });
+    for (0..3) |_| snap.counters.tls_sessions.note(.{ .suite = .aes_128_gcm_sha256, .group = .x25519_mlkem768 });
+    var settled = Io.Writer.Allocating.init(testing.allocator);
+    defer settled.deinit();
+    const after = try dash.drawPanel(&settled.writer, &snap, win, 1.0, 30.0, false);
+    try testing.expectEqual(std.mem.count(u8, settled.written(), "\n"), after);
+    try testing.expectEqual(before, after);
+    try testing.expectEqualStrings(
+        "🔒 tls 1.3 TLS_AES_128_GCM_SHA256 · X25519MLKEM768   +1 more",
+        std.mem.trimStart(u8, lockLine(settled.written()).?.text, " "),
+    );
+
+    // A plain-http target has nothing to lock, and no row for it.
+    const plain_cfg = cli.Config{ .url = try cli.parseUrl("http://127.0.0.1/") };
+    var plain_dash = Dashboard.init(io, &plain_cfg, .empty, &dash_buf);
+    plain_dash.colors = .{};
+    plain_dash.term_cols = 120;
+    var plain = Io.Writer.Allocating.init(testing.allocator);
+    defer plain.deinit();
+    const plain_lines = try plain_dash.drawPanel(&plain.writer, &snap, win, 1.0, 30.0, false);
+    try testing.expect(lockLine(plain.written()) == null);
+    try testing.expectEqual(after - 1, plain_lines);
+}
+
+test "the lock row sheds pieces, then cuts, rather than wrap a narrow terminal" {
+    var rt = try zio.Runtime.init(testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    const cfg = cli.Config{ .url = try cli.parseUrl("https://127.0.0.1/") };
+    var dash_buf: [64]u8 = undefined;
+    var dash = Dashboard.init(io, &cfg, .empty, &dash_buf);
+    dash.colors = .{};
+
+    var snap: stats.Snapshot = .{ .hist = try stats.newHistogram(testing.allocator), .counters = .{} };
+    defer snap.deinit();
+    snap.hist.record(1000);
+    for (0..2) |_| snap.counters.tls_sessions.note(.{ .suite = .aes_128_gcm_sha256, .group = .x25519_mlkem768 });
+    snap.counters.tls_sessions.note(.{ .suite = .chacha20_poly1305_sha256, .group = .x25519 });
+    const win: Dashboard.Window = .{ .rate = 100, .bps = 1000, .seconds = 1.0, .at_s = 1.0 };
+
+    const Case = struct { cols: usize, row: []const u8 };
+    const cases = [_]Case{
+        // Everything fits: 17 gutter + 60 row, the last column left free.
+        .{ .cols = 78, .row = "🔒 tls 1.3 TLS_AES_128_GCM_SHA256 · X25519MLKEM768   +1 more" },
+        // The version label goes first: TLS 1.3 is all zrk speaks.
+        .{ .cols = 70, .row = "🔒 TLS_AES_128_GCM_SHA256 · X25519MLKEM768   +1 more" },
+        // Then the count of others, which still leaves suite and group whole.
+        .{ .cols = 60, .row = "🔒 TLS_AES_128_GCM_SHA256 · X25519MLKEM768" },
+        // Then the cut, on a code point boundary.
+        .{ .cols = 50, .row = "🔒 TLS_AES_128_GCM_SHA256 · X255" },
+    };
+    for (cases) |case| {
+        dash.term_cols = case.cols;
+        var out = Io.Writer.Allocating.init(testing.allocator);
+        defer out.deinit();
+        const n = try dash.drawPanel(&out.writer, &snap, win, 1.0, 30.0, false);
+        try testing.expectEqual(std.mem.count(u8, out.written(), "\n"), n);
+        const row = lockLine(out.written()).?;
+        try testing.expectEqualStrings(case.row, std.mem.trimStart(u8, row.text, " "));
+        try testing.expect(row.cols <= case.cols - 1);
+    }
 }
 
 test "a live repaint is bracketed by exactly one synchronized update" {

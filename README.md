@@ -278,9 +278,16 @@ negotiate it fails the handshake. All three transports run the same TLS client,
 every `--tls-*` flag means the same thing over TCP and QUIC. Certificates are
 verified against the system store unless `-k` says otherwise.
 
-The final report says what the run was measured under, one line per
-combination the handshakes settled on, so a fleet behind a balancer that split
-between two suites says so:
+zrk says what the run was measured under. The live dashboard has a lock row
+under the counters, filled in from the first handshake: the suite and group
+most handshakes settled on, and how many other combinations there were.
+
+```
+🔒 tls 1.3 TLS_AES_128_GCM_SHA256 · X25519MLKEM768   +1 more
+```
+
+The plain summary (`--plain`, a pipe, `--output`) lists every combination, one
+line each, so a fleet behind a balancer that split between two suites says so:
 
 ```
   tls 1.3: TLS_AES_128_GCM_SHA256, X25519MLKEM768  ·  20 handshakes
