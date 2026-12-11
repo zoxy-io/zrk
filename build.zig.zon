@@ -50,10 +50,11 @@
         // embedder-chosen `groups`/`key_shares`, which `--tls-groups` and
         // the post-quantum default are.
         //
-        // A path to the local zssl branch until that branch is pushed: this
-        // must become a git URL and hash before the change leaves the machine.
+        // Pinned at the head of zoxy-io/zssl#28, which brings the last two.
+        // zssl merges with merge commits, so this commit stays on its main.
         .zssl = .{
-            .path = "../../../../zssl/.claude/worktrees/pqc",
+            .url = "git+https://github.com/zoxy-io/zssl#3361d4da10ab1e5b399dd0ec9b643f90b4e2325f",
+            .hash = "zssl-0.0.1-5ocyiAWlFQAlULI6S3lp58wGuZ5gvTsU6NzAdIZhcn95",
         },
         // QUIC, QPACK and HTTP/3 — sans-I/O, like h2 and zssl. It opens no
         // socket, reads no clock, draws no entropy and runs no TLS handshake:
