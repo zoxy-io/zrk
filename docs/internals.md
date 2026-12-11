@@ -27,7 +27,7 @@
 | `src/runner.zig` | The reusable run loop the CLI and library embedders both call. |
 | `src/connection.zig` | The per-connection pacing loop (the coordinated-omission core). |
 | `src/pace.zig` | Closed-form nanosecond send schedule per connection and send index. |
-| `src/tls.zig` | TLS over a stream: the `std.Io` adapter over [zssl](https://github.com/zoxy-io/zssl)'s sans-I/O engine, plus the X.509 chain and hostname verification zssl leaves to its embedder (system CA bundle, `-k`). |
+| `src/tls.zig` | TLS over a stream: the `std.Io` adapter over [zssl](https://github.com/zoxy-io/zssl)'s sans-I/O engine, plus the X.509 chain and hostname verification zssl leaves to its embedder (system CA bundle, `--tls-cacert`, `-k`). Also the client configuration both transports start from (`clientConfig`) — `h3conn.zig` runs the same zssl client in RFC 9001 QUIC mode — and the per-(suite, group) handshake tally the report prints. |
 | `src/stats.zig` | Shared statistics shards, transport state ownership, and snapshot/final aggregation. |
 | `src/report.zig` | Machine-readable JSON summary + SLO/CI exit-code gates. |
 | `src/tui.zig` | Live dashboard and final report. |

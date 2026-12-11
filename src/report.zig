@@ -11,6 +11,7 @@ const stats = @import("stats.zig");
 const hdr = @import("hdr.zig");
 const connection = @import("connection.zig");
 const workload = @import("workload.zig");
+const tlsmod = @import("tls.zig");
 
 /// Fraction of outcomes that were failures: non-2xx/3xx responses, socket
 /// errors (connect/read/write/timeout), and `--deadline` misses, over all
@@ -262,6 +263,8 @@ pub fn writeJson(
         c.connect_errors, c.read_errors, c.write_errors, c.timeouts, c.deadline_errors, c.status_errors,
     });
 
+    if (cfg.url.isTls()) try writeTlsJson(w, cfg, c.tls_sessions);
+
     // Present only for a run with a workload: absent and all-zero would say
     // different things.
     if (run.workload) |timing| {
@@ -422,6 +425,32 @@ pub const TimeSeries = struct {
 };
 
 /// Emit the reconstructed `scheme://host:port/target` as a JSON string.
+/// The offer the `--tls-*` flags made, and what the handshakes settled on.
+/// Present for every TLS run, and only for those: a cleartext run has
+/// nothing to say here, and an empty object would read as "no handshakes".
+fn writeTlsJson(w: *Io.Writer, cfg: *const cli.Config, tally: tlsmod.SessionTally) !void {
+    const offered = cfg.tlsOptions();
+    try w.print("  \"tls\": {{ \"version\": \"1.3\", \"handshakes\": {d}, \"sessions\": [", .{tally.total()});
+    var storage: [tlsmod.SessionTally.entries_max]tlsmod.SessionTally.Entry = undefined;
+    for (tally.entries(&storage), 0..) |entry, index| {
+        try w.print("{s} {{ \"cipher\": \"{s}\", \"group\": \"{s}\", \"handshakes\": {d} }}", .{
+            if (index == 0) "" else ",",
+            tlsmod.suiteName(entry.session.suite),
+            entry.session.group.name(),
+            entry.handshakes,
+        });
+    }
+    try w.writeAll(" ], \"offered\": { \"ciphers\": [");
+    for (offered.cipher_suites, 0..) |suite, index| {
+        try w.print("{s} \"{s}\"", .{ if (index == 0) "" else ",", tlsmod.suiteName(suite) });
+    }
+    try w.writeAll(" ], \"groups\": [");
+    for (offered.groups, 0..) |group, index| {
+        try w.print("{s} \"{s}\"", .{ if (index == 0) "" else ",", group.name() });
+    }
+    try w.writeAll(" ] } },\n");
+}
+
 fn writeUrl(w: *Io.Writer, cfg: *const cli.Config) !void {
     try w.writeByte('"');
     try w.print("{s}://", .{@tagName(cfg.url.scheme)});
@@ -940,4 +969,53 @@ test "writeJson reports a workload's cost only for a run that had one" {
     try testing.expectApproxEqAbs(@as(f64, 20), next.get("total_ms").?.float, 1e-9);
     try testing.expectApproxEqAbs(@as(f64, 9000), next.get("p99_us").?.float, 1e-9);
     try testing.expectEqual(@as(i64, 0), w.get("response").?.object.get("calls").?.integer);
+}
+
+test "writeJson reports the TLS sessions for an https run, and nothing for http" {
+    var snap: stats.Snapshot = .{
+        .hist = try stats.newHistogram(testing.allocator),
+        .counters = .{},
+    };
+    defer snap.deinit();
+    snap.hist.record(1000);
+    snap.counters.completed = 1;
+    // A fleet that split, the minority under a suite only an explicit offer
+    // reaches: the report has to name both, majority first.
+    for (0..3) |_| snap.counters.tls_sessions.note(.{ .suite = .chacha20_poly1305_sha256, .group = .x25519 });
+    snap.counters.tls_sessions.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp256r1 });
+
+    var cleartext = Io.Writer.Allocating.init(testing.allocator);
+    defer cleartext.deinit();
+    const plain_cfg = testConfig();
+    try writeJson(testing.allocator, &cleartext.writer, &plain_cfg, &snap, .{ .elapsed_s = 1.0, .launched = 1 });
+    try testing.expect(std.mem.indexOf(u8, cleartext.written(), "\"tls\"") == null);
+
+    var cfg = testConfig();
+    cfg.url = try cli.parseUrl("https://127.0.0.1:8443/");
+    const offer = [_]tlsmod.CipherSuite{ .chacha20_poly1305_sha256, .aes_256_gcm_sha384 };
+    cfg.tls_ciphers = &offer;
+    var secure = Io.Writer.Allocating.init(testing.allocator);
+    defer secure.deinit();
+    try writeJson(testing.allocator, &secure.writer, &cfg, &snap, .{ .elapsed_s = 1.0, .launched = 1 });
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, secure.written(), .{});
+    defer parsed.deinit();
+    const tls = parsed.value.object.get("tls").?.object;
+    try testing.expectEqualStrings("1.3", tls.get("version").?.string);
+    try testing.expectEqual(@as(i64, 4), tls.get("handshakes").?.integer);
+    const sessions = tls.get("sessions").?.array.items;
+    try testing.expectEqual(@as(usize, 2), sessions.len);
+    try testing.expectEqualStrings("TLS_CHACHA20_POLY1305_SHA256", sessions[0].object.get("cipher").?.string);
+    try testing.expectEqualStrings("x25519", sessions[0].object.get("group").?.string);
+    try testing.expectEqual(@as(i64, 3), sessions[0].object.get("handshakes").?.integer);
+    try testing.expectEqualStrings("TLS_AES_256_GCM_SHA384", sessions[1].object.get("cipher").?.string);
+    try testing.expectEqualStrings("secp256r1", sessions[1].object.get("group").?.string);
+    const ciphers = tls.get("offered").?.object.get("ciphers").?.array.items;
+    try testing.expectEqual(@as(usize, 2), ciphers.len);
+    try testing.expectEqualStrings("TLS_CHACHA20_POLY1305_SHA256", ciphers[0].string);
+    try testing.expectEqualStrings("TLS_AES_256_GCM_SHA384", ciphers[1].string);
+    // No --tls-groups: the default offer, post-quantum first.
+    const groups = tls.get("offered").?.object.get("groups").?.array.items;
+    try testing.expectEqual(tlsmod.groups_default.len, groups.len);
+    try testing.expectEqualStrings("X25519MLKEM768", groups[0].string);
 }

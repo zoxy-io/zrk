@@ -149,12 +149,16 @@ pub fn run(
     // Load the system trust store once (shared, read-mostly) for HTTPS
     // with verification enabled.
     //
-    // `--http3` included: it terminates TLS through `quic_tls.zig` rather than
-    // zssl, but the trust decision is the same one — `tls.Trust` serves both
-    // engines — so the store it reads has to be loaded for both.
+    // `--http3` included: it runs the same zssl client in QUIC mode, and the
+    // same `tls.Trust` over the same store.
+    //
+    // `--tls-cacert` replaces it rather than adding to it; see `loadFile`.
     var ca_store: ?tlsmod.CaStore = null;
     if (cfg.url.isTls() and !cfg.insecure) {
-        ca_store = try tlsmod.CaStore.load(arena, io);
+        ca_store = if (cfg.tls_cacert) |path|
+            try tlsmod.CaStore.loadFile(arena, io, path)
+        else
+            try tlsmod.CaStore.load(arena, io);
     }
     const ca_ptr: ?*tlsmod.CaStore = if (ca_store) |*c| c else null;
 
@@ -220,6 +224,7 @@ pub fn run(
         .stop = &stop,
         .allocator = arena,
         .ca_store = ca_ptr,
+        .tls = cfg.tlsOptions(),
         .dynamic = dynamic_ptr,
         // histogram/counters/stats_mutex/tls_state/index are filled in by buildParams.
         .histogram = undefined,

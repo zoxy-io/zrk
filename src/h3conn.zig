@@ -66,7 +66,7 @@ const cli = @import("cli.zig");
 const conn = @import("connection.zig");
 const httpmod = @import("http.zig");
 const tlsmod = @import("tls.zig");
-const quic_tls = @import("quic_tls.zig");
+const zssl = @import("zssl");
 const workload = @import("workload.zig");
 
 /// Request streams this endpoint tracks at once, which is the ceiling on
@@ -258,11 +258,33 @@ fn reconnectPause(timeout_ns: u64, draw: u64) Io.Duration {
 /// which is the churn `--deadline-abort` is off by default to avoid.
 const progress_bound_multiple: u64 = 2;
 
-/// The two SHA-256 suites `quic_tls.zig` can negotiate, in preference order.
-const offered_suites = [_]quic_tls.CipherSuite{
-    .aes_128_gcm_sha256,
-    .chacha20_poly1305_sha256,
-};
+/// RFC 9114 §3.1: the one protocol to offer, and the one zssl's QUIC mode
+/// requires the server to select (RFC 9001 §8.1).
+const h3_alpn: []const []const u8 = &.{"h3"};
+
+/// How many handshake octets are handed to zssl per call. zssl takes every
+/// octet it is given into its reassembly buffer, which has to hold the
+/// server's largest message and nothing much past it; a datagram's worth at a
+/// time keeps the push behind the message it is completing however much the
+/// connection had buffered.
+const crypto_feed_octets: usize = 1200;
+
+/// zssl's encryption levels in h3's terms: 1-RTT is `application` there.
+fn levelOf(level: zssl.quic.Level) quic.crypto.Level {
+    return switch (level) {
+        .initial => .initial,
+        .handshake => .handshake,
+        .application => .one_rtt,
+    };
+}
+
+fn suiteOf(suite: tlsmod.CipherSuite) quic.crypto.Suite {
+    return switch (suite) {
+        .aes_128_gcm_sha256 => .aes_128_gcm_sha256,
+        .aes_256_gcm_sha384 => .aes_256_gcm_sha384,
+        .chacha20_poly1305_sha256 => .chacha20_poly1305_sha256,
+    };
+}
 
 /// RFC 9000 §2.1: client-initiated unidirectional streams are 2, 6, 10. Fixed
 /// rather than allocated, because there are exactly three and their order is
@@ -329,7 +351,24 @@ const Retry = struct {
 pub const State = struct {
     connection: Connection = undefined,
     http3: Http3 = undefined,
-    client: quic_tls.Client = undefined,
+    /// The TLS client: zssl's, the one the TCP transports run, in RFC 9001
+    /// mode. Holds libcrypto state from `begin` until `deinit` or the next
+    /// `begin`, which is what `client_live` tracks.
+    client: zssl.ClientHandshake = undefined,
+    client_live: bool = false,
+    /// zssl's reassembly space: the server's largest handshake message, plus
+    /// one feed's worth. zssl's push fails when what it already holds of a
+    /// message and the new chunk overflow the buffer together, so without
+    /// the margin a Certificate message within a chunk of the limit could be
+    /// refused as too large depending on how its bytes happened to arrive.
+    reassembly: [tlsmod.reassembly_bytes + crypto_feed_octets]u8 = undefined,
+    /// Where zssl writes our Finished flight.
+    crypto_out: [zssl.ClientHandshake.quic_out_bytes_min]u8 = undefined,
+    /// Our transport parameters. Here rather than on `begin`'s frame because
+    /// a HelloRetryRequest's second ClientHello carries them again, and that
+    /// is written from `pumpCrypto`.
+    parameters: [zssl.quic.transport_parameters_bytes_max]u8 = undefined,
+    parameters_len: usize = 0,
 
     slots: [requests_max]Slot = @splat(.{}),
     /// Streams the connection has reported data on, so a pass can drain each
@@ -381,6 +420,13 @@ pub const State = struct {
     /// a field before this runs.
     pub fn init(self: *State) void {
         self.* = .{};
+    }
+
+    /// Release the TLS client's libcrypto state, if a handshake left any.
+    pub fn deinit(self: *State) void {
+        if (!self.client_live) return;
+        self.client.deinit();
+        self.client_live = false;
     }
 };
 
@@ -831,11 +877,14 @@ fn segmentOctets(control: []const u8) ?usize {
 fn begin(p: *conn.Params, state: *State) bool {
     const io = p.io;
 
-    var seed: [64]u8 = undefined;
+    var seed: [tlsmod.entropy_bytes]u8 = undefined;
     io.randomSecure(&seed) catch {
         conn.noteError(p, .connect);
         return false;
     };
+    // zssl copies the scalars into its own `Config` and wipes those at
+    // `deinit`; this copy is the one it cannot reach.
+    defer std.crypto.secureZero(u8, &seed);
     var identifiers: [2 * connection_id_octets]u8 = undefined;
     io.randomSecure(&identifiers) catch {
         conn.noteError(p, .connect);
@@ -865,8 +914,7 @@ fn begin(p: *conn.Params, state: *State) bool {
     // What this endpoint advertises: its comptime limits, not a policy. A
     // `Connection` enforces what it was built with, so advertising anything
     // else would be advertising a window it will not honour.
-    var parameters: [512]u8 = undefined;
-    const parameters_len = quic.transport_parameters.encode(&parameters, &.{
+    state.parameters_len = quic.transport_parameters.encode(&state.parameters, &.{
         .initial_max_data = 1 << 20,
         .initial_max_stream_data_bidi_local = stream_receive_octets,
         .initial_max_stream_data_bidi_remote = stream_receive_octets,
@@ -895,27 +943,17 @@ fn begin(p: *conn.Params, state: *State) bool {
         .host = p.host,
     };
 
-    state.client = .init(.{
-        .server_name = p.host,
-        .alpn = "h3",
-        .transport_parameters = parameters[0..parameters_len],
-        .offer = &offered_suites,
-        .random = seed[0..32].*,
-        .key_seed = seed[32..64].*,
-        // Null only when there is nothing to check against, which is what
-        // `--insecure` means and the one thing that means it.
-        .chain_verifier = if (state.trust.bundle == null) null else .{
-            .context = &state.trust,
-            .verify = tlsmod.Trust.verifyList,
-        },
-    });
+    // The same client configuration the TCP transports build, plus RFC 9001
+    // mode — so `--tls-*`, the trust decision and the retry share mean here
+    // exactly what they mean there.
+    state.deinit();
+    var config = tlsmod.clientConfig(&seed, p.host, h3_alpn, &state.trust, &p.tls, &state.reassembly);
+    config.quic = .{ .transport_parameters = state.parameters[0..state.parameters_len] };
+    state.client = .init(&config);
+    state.client_live = true;
 
-    var hello: [2048]u8 = undefined;
-    const client_hello = state.client.clientHello(&hello) catch {
-        conn.noteError(p, .connect);
-        return false;
-    };
-    state.connection.cryptoIn(.initial, client_hello) catch {
+    const hello = state.client.startCrypto();
+    state.connection.cryptoIn(levelOf(hello.level), hello.bytes) catch {
         conn.noteError(p, .connect);
         return false;
     };
@@ -925,59 +963,100 @@ fn begin(p: *conn.Params, state: *State) bool {
 /// Move handshake octets between the connection and the TLS client in both
 /// directions, and install whatever the key schedule produced.
 fn pumpCrypto(p: *conn.Params, state: *State) bool {
-    for ([_]quic.crypto.Level{ .initial, .handshake, .one_rtt }) |level| {
-        const available = state.connection.cryptoOut(level);
-        if (available.len == 0) continue;
-        const consumed = state.client.read(level, available) catch {
-            // A handshake this endpoint could not follow. Before the connection
-            // is established that is a connect failure; after it, a
-            // post-handshake message we could not read, which kills the
-            // connection and every request on it.
-            failHandshakeOrRead(p, state);
-            return false;
-        };
-        state.connection.cryptoConsumed(level, consumed);
-    }
-
-    for (state.client.drainInstalls()) |one| {
-        var secret = quic.crypto.Secret.init(&one.secret) catch {
-            failHandshakeOrRead(p, state);
-            return false;
-        };
-        // Switched rather than forwarded: `installSecret`'s direction is an
-        // anonymous enum declared in its own signature, so the two types are
-        // distinct even though the tags are the same.
-        const installed = switch (one.direction) {
-            .send => state.connection.installSecret(one.level, .send, &secret, one.suite),
-            .receive => state.connection.installSecret(one.level, .receive, &secret, one.suite),
-        };
-        installed catch {
-            failHandshakeOrRead(p, state);
-            return false;
-        };
-    }
-
-    if (state.client.drainTransportParameters()) |octets| {
-        state.connection.transportParametersIn(octets) catch {
-            failHandshakeOrRead(p, state);
-            return false;
-        };
-    }
-
-    const finished = state.client.drainFinished();
-    if (finished.len > 0) {
-        state.connection.cryptoIn(.handshake, finished) catch {
-            failHandshakeOrRead(p, state);
-            return false;
-        };
+    // In level order, so a pass that brings the server's whole flight hands
+    // zssl the ServerHello before the Handshake-level messages it keys. Each
+    // level is readable only once the connection holds its receive keys,
+    // which zssl installed when it got that far — so nothing here arrives at
+    // a level zssl is not ready for.
+    for ([_]zssl.quic.Level{ .initial, .handshake, .application }) |level| {
+        while (true) {
+            const available = state.connection.cryptoOut(levelOf(level));
+            if (available.len == 0) break;
+            const take = @min(available.len, crypto_feed_octets);
+            var event = state.client.handleCrypto(level, available[0..take], &state.crypto_out) catch |err| {
+                failHandshakeOrRead(p, state, err);
+                return false;
+            };
+            // zssl copied the octets into its reassembly buffer.
+            state.connection.cryptoConsumed(levelOf(level), take);
+            // Every event before the next `handleCrypto`, which refuses to
+            // run past one left behind.
+            while (event) |ready| : (event = state.client.drainCrypto(&state.crypto_out) catch |err| {
+                failHandshakeOrRead(p, state, err);
+                return false;
+            }) {
+                if (!applyCrypto(p, state, ready)) return false;
+            }
+        }
     }
     return true;
 }
 
-/// A TLS or key-schedule failure, charged to whichever phase it happened in.
-fn failHandshakeOrRead(p: *conn.Params, state: *State) void {
+/// Hand one of zssl's QUIC events to the connection.
+fn applyCrypto(p: *conn.Params, state: *State, event: zssl.ClientHandshake.QuicEvent) bool {
+    switch (event) {
+        // The second ClientHello after a retry, or our Finished flight.
+        .crypto => |out| state.connection.cryptoIn(levelOf(out.level), out.bytes) catch |err| {
+            failHandshakeOrRead(p, state, err);
+            return false;
+        },
+        .secret => |one| {
+            // Copied: zssl's bytes are borrowed until its next call.
+            var secret = quic.crypto.Secret.init(one.bytes) catch |err| {
+                failHandshakeOrRead(p, state, err);
+                return false;
+            };
+            defer secret.discard();
+            // Switched rather than forwarded: `installSecret`'s direction is an
+            // anonymous enum declared in its own signature, so the two types
+            // are distinct even though the tags are the same.
+            const installed = switch (one.direction) {
+                .send => state.connection.installSecret(levelOf(one.level), .send, &secret, suiteOf(one.suite)),
+                .receive => state.connection.installSecret(levelOf(one.level), .receive, &secret, suiteOf(one.suite)),
+            };
+            installed catch |err| {
+                failHandshakeOrRead(p, state, err);
+                return false;
+            };
+        },
+        .transport_parameters => |octets| state.connection.transportParametersIn(octets) catch |err| {
+            failHandshakeOrRead(p, state, err);
+            return false;
+        },
+        // No resumption here: a ticket is read and dropped, which is what
+        // keeps a server that sends two from stalling the stream behind them.
+        .ticket => {},
+        // Our Finished is out and the server's verified.
+        .connected => conn.noteTlsSession(p, tlsmod.sessionOf(&state.client)),
+    }
+    return true;
+}
+
+fn handshakeCompleted(state: *const State) bool {
+    return state.client_live and state.client.state == .connected;
+}
+
+/// The peer closed the connection before the handshake completed. RFC 9001
+/// §4.8 carries a TLS alert as CRYPTO_ERROR, 0x0100 plus the alert, so a
+/// server that shares no suite or group with the offer is told apart from
+/// one that closed for a transport reason.
+fn noteRefused(p: *conn.Params, state: *const State) void {
+    const code = state.connection.close_code;
+    const base = zssl.quic.crypto_error_base;
+    if (!state.connection.close_is_application and code >= base and code - base <= std.math.maxInt(u8)) {
+        conn.noteConnectFailureAlert(p, error.TlsHandshakeRefused, @intCast(code - base));
+    } else {
+        conn.noteConnectFailure(p, error.QuicHandshakeClosed);
+    }
+}
+
+/// A TLS or key-schedule failure, charged to whichever phase it happened in:
+/// before the connection is established, a connect failure named the way the
+/// TCP transports name theirs; after it, a post-handshake message we could
+/// not read, which kills the connection and every request on it.
+fn failHandshakeOrRead(p: *conn.Params, state: *State, err: anyerror) void {
     if (state.connection.state == .handshaking) {
-        conn.noteConnectFailure(p, if (state.trust.failed) error.CertificateVerificationFailed else error.TlsHandshakeFailed);
+        conn.noteConnectFailure(p, state.trust.classify(err));
     } else {
         failAll(p, state, .read);
     }
@@ -1533,6 +1612,13 @@ fn pollTransport(p: *conn.Params, state: *State) bool {
             },
             .stream_stopped => |value| _ = stopped(p, state, value.stream, value.code),
             .closed => |value| {
+                // Before the handshake completed, the peer refused the
+                // connection rather than the requests queued behind it: a
+                // connect failure, charged the way a handshake timeout is.
+                if (!handshakeCompleted(state)) {
+                    noteRefused(p, state);
+                    return false;
+                }
                 // Requests still in flight are lost whatever the code says.
                 // The close itself is a failure only when it names one: a
                 // server shutting down cleanly — after a GOAWAY, or retiring
@@ -1969,6 +2055,9 @@ const Fixture = struct {
     fn destroy(self: *Fixture) void {
         self.histogram.deinit();
         self.rt.deinit();
+        // A test that ran `begin` left a zssl client holding libcrypto state,
+        // which `testing.allocator` cannot see leak.
+        self.state.deinit();
         testing.allocator.destroy(self.state);
         testing.allocator.destroy(self);
     }
@@ -2142,6 +2231,10 @@ test "a silent peer hears one ClientHello, then a CONNECTION_CLOSE after two tim
     f.params.address = silent.address;
     f.params.timeout_ns = 100 * ms;
     f.params.h3_state = f.state;
+    // A classical offer, so the ClientHello fits one datagram and "one" below
+    // is exact; the default's hybrid share takes two (see the next test).
+    const defaults: tlsmod.Options = .{};
+    f.params.tls = .init(defaults.cipher_suites, &.{.x25519});
 
     // The run ends at 150 ms: past one timeout, inside two. Nothing is
     // charged, and what reached the peer is the ClientHello alone, one
@@ -2163,4 +2256,29 @@ test "a silent peer hears one ClientHello, then a CONNECTION_CLOSE after two tim
     try testing.expectEqual(@as(u64, 1), f.counters.connect_errors);
     const given_up = try drainSilent(io, &silent);
     try testing.expectEqual(hello.first + 1, given_up.first);
+}
+
+test "the default ClientHello, with its post-quantum share, is two Initial datagrams and no more" {
+    const f = try Fixture.create();
+    defer f.destroy();
+    const io = f.params.io;
+    const ms = std.time.ns_per_ms;
+
+    const loopback = try net.IpAddress.parse("127.0.0.1", 0);
+    var silent = try loopback.bind(io, .{ .mode = .dgram });
+    defer silent.close(io);
+    f.params.address = silent.address;
+    f.params.timeout_ns = 100 * ms;
+    f.params.h3_state = f.state;
+
+    // X25519MLKEM768's 1,216-octet share and X25519's beside it put the
+    // hello past one datagram, so the default offer costs a second one —
+    // the price of the hybrid on the wire, and nothing beyond it: no probe is
+    // due inside 150 ms, the same as above.
+    f.params.end = .{ .nanoseconds = conn.now(io).nanoseconds + 150 * ms };
+    run(&f.params);
+    try testing.expectEqual(@as(u64, 0), f.counters.connect_errors);
+    const hello = try drainSilent(io, &silent);
+    try testing.expectEqual(@as(u32, 2), hello.first);
+    try testing.expectEqual(@as(u32, 0), hello.other);
 }

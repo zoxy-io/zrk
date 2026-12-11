@@ -18,6 +18,7 @@ const connection = @import("connection.zig");
 const stats = @import("stats.zig");
 const workload = @import("workload.zig");
 const report = @import("report.zig");
+const tlsmod = @import("tls.zig");
 
 /// Live latency spectrogram geometry. The waterfall keeps the last
 /// `spec_rows_max` per-interval distributions (newest at the bottom), each
@@ -750,6 +751,19 @@ pub const Dashboard = struct {
         if (self.cfg.rate_end) |end| {
             try w.print("  ramp {d} → {d} req/s  ·  {d:.0} req/s over the final {d:.1}s\n", .{
                 self.cfg.rate, end, run.end_rate, run.end_window_s,
+            });
+        }
+
+        // What the run was measured under, one line per combination: a fleet
+        // behind a balancer that split between two suites says so here
+        // instead of being summarised as whichever came first.
+        var sessions: [tlsmod.SessionTally.entries_max]tlsmod.SessionTally.Entry = undefined;
+        for (c.tls_sessions.entries(&sessions)) |entry| {
+            try w.print("  tls 1.3: {s}, {s}  ·  {d} handshake{s}\n", .{
+                tlsmod.suiteName(entry.session.suite),
+                entry.session.group.name(),
+                entry.handshakes,
+                if (entry.handshakes == 1) "" else "s",
             });
         }
 

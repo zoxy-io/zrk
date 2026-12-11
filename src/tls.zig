@@ -59,6 +59,37 @@ pub const CaStore = struct {
         return .{ .bundle = bundle };
     }
 
+    pub const LoadFileError = error{
+        CaFileNotFound,
+        CaFileAccessDenied,
+        /// Not a PEM bundle `std.crypto.Certificate.Bundle` could read.
+        CaFileMalformed,
+        /// The file parsed and held no certificate still in date — which
+        /// `Bundle` skips rather than refuses, so without this a stale CA
+        /// would turn into a run of verification failures with no reason.
+        CaFileHasNoCertificates,
+        OutOfMemory,
+    };
+
+    /// `--tls-cacert`: trust the PEM certificates in `path` and nothing else.
+    ///
+    /// *Instead of* the system store, the way curl's `--cacert` is: a
+    /// private CA is the reason to pass one, and adding it to the system
+    /// anchors would let a public certificate for the same name through on
+    /// a run that meant to pin the private one.
+    pub fn loadFile(gpa: std.mem.Allocator, io: Io, path: []const u8) LoadFileError!CaStore {
+        var bundle: Certificate.Bundle = .empty;
+        errdefer bundle.deinit(gpa);
+        bundle.addCertsFromFilePath(gpa, io, Io.Timestamp.now(io, .real), Io.Dir.cwd(), path) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.FileNotFound => error.CaFileNotFound,
+            error.AccessDenied, error.PermissionDenied => error.CaFileAccessDenied,
+            else => error.CaFileMalformed,
+        };
+        if (bundle.map.count() == 0) return error.CaFileHasNoCertificates;
+        return .{ .bundle = bundle };
+    }
+
     pub fn deinit(self: *CaStore, gpa: std.mem.Allocator) void {
         self.bundle.deinit(gpa);
     }
@@ -73,11 +104,268 @@ const write_buffer_bytes = 8 * 1024;
 /// 8 KiB; real chains with a 4096-bit RSA leaf and two intermediates clear
 /// that but not by much, so this is doubled from the floor rather than set at
 /// it.
-const reassembly_bytes = 16 * 1024;
+pub const reassembly_bytes = 16 * 1024;
 
 /// One whole record, which is what `handleRecord` and `sendApplicationData`
 /// both need to write into.
 const out_bytes = zssl.ClientHandshake.out_bytes_min;
+
+pub const CipherSuite = zssl.cipher_suite.CipherSuite;
+
+/// What the ClientHello offers: the `--tls-*` flags, resolved. Shared by
+/// both engines, so a flag means the same thing over TCP and QUIC.
+pub const Options = struct {
+    /// In preference order, each at most once (zssl asserts both).
+    cipher_suites: []const CipherSuite = &zssl.cipher_suite.offer_default,
+    /// In preference order, each at most once.
+    groups: []const Group = &groups_default,
+    /// What the first ClientHello carries a share for: `keyShares(groups)`,
+    /// held here because zssl borrows the slice for the whole handshake and
+    /// an `Options` outlives every handshake made under it. Set through
+    /// `init`, which is what keeps it a subset of `groups` — zssl asserts it.
+    key_share_storage: [2]Group = .{ .x25519_mlkem768, .x25519 },
+    key_share_len: u8 = 2,
+
+    pub fn init(cipher_suites: []const CipherSuite, groups: []const Group) Options {
+        var options: Options = .{ .cipher_suites = cipher_suites, .groups = groups };
+        options.key_share_len = @intCast(keyShares(groups, &options.key_share_storage).len);
+        return options;
+    }
+
+    pub fn keyShareGroups(self: *const Options) []const Group {
+        return self.key_share_storage[0..self.key_share_len];
+    }
+};
+
+/// A suite's IANA name (RFC 8446 §B.4): how `--tls-ciphers` takes it, and
+/// how the report prints it, so the one can be pasted into the other.
+pub fn suiteName(suite: CipherSuite) []const u8 {
+    return switch (suite) {
+        .aes_128_gcm_sha256 => "TLS_AES_128_GCM_SHA256",
+        .aes_256_gcm_sha384 => "TLS_AES_256_GCM_SHA384",
+        .chacha20_poly1305_sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+    };
+}
+
+/// The suite `name` spells, in any case, or null.
+pub fn parseSuite(name: []const u8) ?CipherSuite {
+    for (std.enums.values(CipherSuite)) |suite| {
+        if (std.ascii.eqlIgnoreCase(name, suiteName(suite))) return suite;
+    }
+    return null;
+}
+
+/// The key-exchange groups zssl can negotiate (RFC 8446 §4.2.7), by wire
+/// code point.
+pub const Group = enum(u16) {
+    /// ML-KEM-768 and X25519 together (RFC 10024, which was
+    /// draft-ietf-tls-ecdhe-mlkem): secure if either is, which is how
+    /// post-quantum key exchange is deployed.
+    x25519_mlkem768 = 0x11ec,
+    x25519 = 0x001d,
+    secp256r1 = 0x0017,
+    secp384r1 = 0x0018,
+
+    /// The IANA registry's spelling, which OpenSSL's `-groups` also takes.
+    pub fn name(group: Group) []const u8 {
+        return switch (group) {
+            .x25519_mlkem768 => "X25519MLKEM768",
+            .x25519 => "x25519",
+            .secp256r1 => "secp256r1",
+            .secp384r1 => "secp384r1",
+        };
+    }
+
+    /// Whether the exchange resists a quantum adversary.
+    pub fn postQuantum(group: Group) bool {
+        return group == .x25519_mlkem768;
+    }
+};
+
+/// The group `name` spells, in any case, or null. Takes the registry's names
+/// and the NIST/OpenSSL aliases for the two curves, since `-groups P-256` is
+/// how most people have typed it before.
+pub fn parseGroup(name: []const u8) ?Group {
+    for (std.enums.values(Group)) |group| {
+        if (std.ascii.eqlIgnoreCase(name, group.name())) return group;
+    }
+    const aliases = [_]struct { []const u8, Group }{
+        .{ "P-256", .secp256r1 },
+        .{ "prime256v1", .secp256r1 },
+        .{ "P-384", .secp384r1 },
+    };
+    for (aliases) |alias| {
+        if (std.ascii.eqlIgnoreCase(name, alias[0])) return alias[1];
+    }
+    return null;
+}
+
+/// The groups offered when `--tls-groups` is not given, in preference
+/// order: the hybrid first, as Chrome, Firefox and OpenSSL 3.5 offer it,
+/// then the classical three.
+pub const groups_default = [_]Group{ .x25519_mlkem768, .x25519, .secp256r1, .secp384r1 };
+
+/// Which of `groups` the first ClientHello carries a key share for: the
+/// preferred one, and — when that one is post-quantum — the first classical
+/// group after it too.
+///
+/// That second share is the browsers' trade, and it matters more here than
+/// it does to them: a server without the hybrid answers on the classical
+/// share in one round trip, where a hello sharing the hybrid alone would be
+/// retried into a second — and a load generator that adds a round trip to
+/// every handshake against most of today's servers is measuring itself.
+pub fn keyShares(groups: []const Group, out: *[2]Group) []const Group {
+    std.debug.assert(groups.len >= 1);
+    out[0] = groups[0];
+    if (!groups[0].postQuantum()) return out[0..1];
+    for (groups[1..]) |group| {
+        if (group.postQuantum()) continue;
+        out[1] = group;
+        return out[0..2];
+    }
+    return out[0..1];
+}
+
+/// What one handshake settled. No version: both engines speak TLS 1.3 and
+/// nothing else, so the report states it rather than counting it.
+pub const Session = struct {
+    suite: CipherSuite,
+    group: Group,
+};
+
+/// Completed handshakes, counted by what they negotiated.
+///
+/// A count per combination rather than the first one seen: connections
+/// behind a load balancer do not have to agree, and a fleet that split
+/// between two suites is exactly what a single "negotiated X" line would
+/// hide. Fixed-size, so it merges and snapshots like the other counters.
+pub const SessionTally = struct {
+    counts: std.EnumArray(CipherSuite, std.EnumArray(Group, u64)) = .initFill(.initFill(0)),
+
+    pub fn note(self: *SessionTally, session: Session) void {
+        self.counts.getPtr(session.suite).getPtr(session.group).* += 1;
+    }
+
+    pub fn add(self: *SessionTally, other: SessionTally) void {
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| {
+                self.counts.getPtr(suite).getPtr(group).* += other.counts.get(suite).get(group);
+            }
+        }
+    }
+
+    pub fn total(self: *const SessionTally) u64 {
+        var sum: u64 = 0;
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| sum += self.counts.get(suite).get(group);
+        }
+        return sum;
+    }
+
+    pub const Entry = struct { session: Session, handshakes: u64 };
+    pub const entries_max = std.enums.values(CipherSuite).len * std.enums.values(Group).len;
+
+    /// The combinations that occurred, most frequent first, written into
+    /// `out`. Ties keep enum order, so two runs that agree print alike.
+    pub fn entries(self: *const SessionTally, out: *[entries_max]Entry) []Entry {
+        var len: usize = 0;
+        for (std.enums.values(CipherSuite)) |suite| {
+            for (std.enums.values(Group)) |group| {
+                const handshakes = self.counts.get(suite).get(group);
+                if (handshakes == 0) continue;
+                out[len] = .{ .session = .{ .suite = suite, .group = group }, .handshakes = handshakes };
+                len += 1;
+            }
+        }
+        std.sort.insertion(Entry, out[0..len], {}, struct {
+            fn moreFrequent(_: void, a: Entry, b: Entry) bool {
+                return a.handshakes > b.handshakes;
+            }
+        }.moreFrequent);
+        return out[0..len];
+    }
+};
+
+/// The private material zssl takes for each first-hello key share, and for
+/// the group a HelloRetryRequest may name: sized for the widest group, which
+/// is the hybrid's ML-KEM seed and X25519 scalar together.
+const SharePrivate = @FieldType(zssl.ClientHandshake.Config, "key_share_private");
+const RetryPrivate = @typeInfo(@FieldType(zssl.ClientHandshake.Config, "retry_key_share_private")).optional.child;
+
+/// Random bytes one handshake draws: the client random, the private material
+/// for both first-hello key shares, and the retry's. All of it every time,
+/// though a classical lead leaves the second share unused and most handshakes
+/// never retry: without the retry's, zssl refuses any HelloRetryRequest, and
+/// a server that keys only on a group the hello did not share fails every
+/// handshake it could have completed in one more round trip.
+pub const entropy_bytes = 32 + @sizeOf(SharePrivate) + @sizeOf(RetryPrivate);
+
+comptime {
+    // `Options.key_share_storage` holds as many shares as zssl takes.
+    std.debug.assert(zssl.ClientHandshake.key_shares_max == 2);
+}
+
+/// Whether `host` belongs in SNI. RFC 6066 §3 does not permit an IP literal
+/// in HostName, and QUICHE (envoy's QUIC) closes a handshake that sends one
+/// with QUIC_HANDSHAKE_FAILED_INVALID_HOSTNAME.
+pub fn sendsServerName(host: []const u8) bool {
+    if (host.len == 0) return false;
+    _ = std.Io.net.IpAddress.parse(host, 0) catch return true;
+    return false;
+}
+
+/// The zssl client configuration both engines start from: TCP's in
+/// `State.handshake`, QUIC's in `h3conn`, which adds `.quic`. One function so
+/// that a `--tls-*` flag, the trust decision and the entropy layout cannot
+/// mean one thing over TCP and another over QUIC.
+///
+/// `trust.bundle == null` is `-k` (or no store): the certificate is then not
+/// looked at at all, CertificateVerify included — see `State.handshake`.
+/// Every slice is borrowed and must outlive the handshake.
+pub fn clientConfig(
+    entropy: *const [entropy_bytes]u8,
+    host: []const u8,
+    alpn: []const []const u8,
+    trust: *Trust,
+    options: *const Options,
+    reassembly: []u8,
+) zssl.ClientHandshake.Config {
+    const verifying = trust.bundle != null;
+    const share_end = 32 + @sizeOf(SharePrivate);
+    return .{
+        .client_random = entropy[0..32].*,
+        .key_share_private = @bitCast(entropy[32..share_end].*),
+        .retry_key_share_private = entropy[share_end..][0..@sizeOf(RetryPrivate)].*,
+        .cipher_suites = options.cipher_suites,
+        // `Group` is the wire code point, so the slices are zssl's `u16`s.
+        .groups = @ptrCast(options.groups),
+        .key_shares = @ptrCast(options.keyShareGroups()),
+        // Sent under `-k` too: a server that needs it to pick a certificate
+        // needs it either way, and withholding it would change which endpoint
+        // is being measured.
+        .server_name = if (sendsServerName(host)) host else null,
+        .alpn_protocols = alpn,
+        .certificate_policy = if (verifying) .leaf_signature else .insecure_no_verification,
+        .chain_verifier = if (verifying) trust.verifier() else null,
+        .reassembly = reassembly,
+    };
+}
+
+/// What `client` settled, once its ServerHello was accepted.
+pub fn sessionOf(client: *const zssl.ClientHandshake) ?Session {
+    const settled = client.negotiated() orelse return null;
+    // zssl negotiates only what it advertises, and `Group` names all of
+    // that; a code point it does not name is a zssl that grew a group this
+    // file was not taught, and filing it under another would lie.
+    const group = std.enums.fromInt(Group, settled.group) orelse return null;
+    return .{ .suite = settled.suite, .group = group };
+}
+
+/// A peer alert's name (RFC 8446 §6), or null for one zssl has no name for.
+pub fn alertName(description: u8) ?[]const u8 {
+    const named = std.enums.fromInt(zssl.alert.Description, description) orelse return null;
+    return @tagName(named);
+}
 
 pub const HandshakeError = error{
     /// The chain did not build to a trusted anchor, the name did not match,
@@ -85,6 +373,11 @@ pub const HandshakeError = error{
     CertificateVerificationFailed,
     /// The peer's bytes were not a TLS 1.3 handshake we could complete.
     TlsHandshakeFailed,
+    /// The peer ended the handshake with a fatal alert; `peerAlert` says
+    /// which. Kept apart from `TlsHandshakeFailed` because a narrowed
+    /// `--tls-*` offer the server shares nothing with lands here, and the
+    /// alert is the only place that says so.
+    TlsHandshakeRefused,
     /// The socket failed, or the peer went away mid-handshake.
     TransportFailed,
     /// A record or flight larger than the buffers sized for it.
@@ -163,6 +456,7 @@ pub const State = struct {
         insecure: bool,
         ca: ?*CaStore,
         alpn: []const []const u8,
+        options: *const Options,
     ) HandshakeError!void {
         _ = gpa;
         // Reconnects land here on a state that still owns the last session.
@@ -185,20 +479,12 @@ pub const State = struct {
             .host = host,
         };
 
-        var entropy: [64]u8 = undefined;
+        var entropy: [entropy_bytes]u8 = undefined;
         io.random(&entropy);
-        self.client = .init(&.{
-            .client_random = entropy[0..32].*,
-            .x25519_private = entropy[32..64].*,
-            // SNI is sent either way: a server that needs it to pick a
-            // certificate needs it under `-k` too, and withholding it would
-            // change which endpoint is being measured.
-            .server_name = host,
-            .alpn_protocols = alpn,
-            .certificate_policy = if (verifying) .leaf_signature else .insecure_no_verification,
-            .chain_verifier = if (verifying) self.trust.verifier() else null,
-            .reassembly = &self.reassembly,
-        });
+        // zssl copies the scalars into its own `Config` and wipes those at
+        // `deinit`; this copy is the one it cannot reach.
+        defer std.crypto.secureZero(u8, &entropy);
+        self.client = .init(&clientConfig(&entropy, host, alpn, &self.trust, options, &self.reassembly));
         self.live = true;
 
         try self.transportWrite(self.client.start(&self.out_read));
@@ -237,6 +523,19 @@ pub const State = struct {
     /// meet, and a load generator should report it rather than crash on it.
     pub fn negotiatedAlpn(self: *State) ?[]const u8 {
         return self.client.alpnSelected();
+    }
+
+    /// What the last handshake settled, once its ServerHello was accepted.
+    pub fn negotiated(self: *State) ?Session {
+        if (!self.live) return null;
+        return sessionOf(&self.client);
+    }
+
+    /// The fatal alert the peer ended the last handshake with, if it sent
+    /// one: the wire byte, for `alertName`.
+    pub fn peerAlert(self: *State) ?u8 {
+        if (!self.live) return null;
+        return self.client.peer_alert_description;
     }
 
     pub fn reader(self: *State) *Io.Reader {
@@ -465,13 +764,8 @@ pub const State = struct {
 /// reason for the failure is kept here because the callback can only answer
 /// with a bool, and "which certificate error" is worth reporting.
 ///
-/// Public because it serves **both** of zrk's TLS engines. QUIC needs a
-/// handshake zssl declines to do, so `quic_tls.zig` is a second engine — but
-/// "does zrk trust this chain" is the same question with the same answer, and
-/// a second copy of it is the last thing a trust decision should have.
-/// `verifyList` is the entry point that engine reaches, and it differs from
-/// the one below only in taking the `certificate_list` octets rather than
-/// zssl's view of them.
+/// Public because both transports reach it: the TCP session below, and
+/// `h3conn`'s, which runs the same zssl client in QUIC mode.
 pub const Trust = struct {
     io: Io,
     /// null when this connection verifies nothing (`-k`, or no trust store).
@@ -481,13 +775,6 @@ pub const Trust = struct {
 
     pub fn verifier(self: *Trust) zssl.ClientHandshake.ChainVerifier {
         return .{ .context = self, .verify = Trust.verify };
-    }
-
-    /// The same decision, for a caller holding the `certificate_list` field's
-    /// octets rather than a zssl wrapper over them — which is what
-    /// `CertificateList` is, so this is the wrapper and nothing else.
-    pub fn verifyList(context: *anyopaque, list: []const u8) bool {
-        return Trust.verify(context, .init(list));
     }
 
     pub fn verify(context: *anyopaque, chain: zssl.certificate_list.CertificateList) bool {
@@ -504,11 +791,12 @@ pub const Trust = struct {
     /// the verifier recorded to tell "we refused the chain" apart from "the
     /// leaf's own signature did not check out" — zssl reports both as
     /// `BadCertificate`, and only the first is a trust decision zrk made.
-    fn classify(self: *const Trust, err: anyerror) HandshakeError {
+    pub fn classify(self: *const Trust, err: anyerror) HandshakeError {
         if (self.failed) return error.CertificateVerificationFailed;
         return switch (err) {
             error.BadCertificate, error.BadSignature => error.CertificateVerificationFailed,
             error.BufferOverflow => error.HandshakeTooLarge,
+            error.PeerAlert => error.TlsHandshakeRefused,
             else => error.TlsHandshakeFailed,
         };
     }
@@ -831,3 +1119,92 @@ test "verifyChain rejects a malformed chain rather than trusting it" {
 /// then sees the mismatch through `negotiatedAlpn` and can report it.
 pub const alpn_http1: []const []const u8 = &.{"http/1.1"};
 pub const alpn_http2: []const []const u8 = &.{ "h2", "http/1.1" };
+
+test "parseSuite takes the IANA names in any case, and nothing else" {
+    for (std.enums.values(CipherSuite)) |suite| {
+        try std.testing.expectEqual(suite, parseSuite(suiteName(suite)).?);
+    }
+    try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, parseSuite("tls_aes_256_gcm_sha384").?);
+    // OpenSSL's TLS 1.2 spellings name no TLS 1.3 suite.
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite("ECDHE-RSA-AES128-GCM-SHA256"));
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite("TLS_AES_128_GCM"));
+    try std.testing.expectEqual(@as(?CipherSuite, null), parseSuite(""));
+}
+
+test "SessionTally merges per combination and lists the most frequent first" {
+    var left: SessionTally = .{};
+    var right: SessionTally = .{};
+    left.note(.{ .suite = .aes_128_gcm_sha256, .group = .x25519 });
+    right.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp384r1 });
+    right.note(.{ .suite = .aes_256_gcm_sha384, .group = .secp384r1 });
+    left.add(right);
+    try std.testing.expectEqual(@as(u64, 3), left.total());
+
+    var storage: [SessionTally.entries_max]SessionTally.Entry = undefined;
+    const listed = left.entries(&storage);
+    try std.testing.expectEqual(@as(usize, 2), listed.len);
+    try std.testing.expectEqual(CipherSuite.aes_256_gcm_sha384, listed[0].session.suite);
+    try std.testing.expectEqual(Group.secp384r1, listed[0].session.group);
+    try std.testing.expectEqual(@as(u64, 2), listed[0].handshakes);
+    try std.testing.expectEqual(CipherSuite.aes_128_gcm_sha256, listed[1].session.suite);
+
+    const empty: SessionTally = .{};
+    try std.testing.expectEqual(@as(usize, 0), empty.entries(&storage).len);
+}
+
+test "alertName names the alerts zssl knows and declines the rest" {
+    try std.testing.expectEqualStrings("handshake_failure", alertName(40).?);
+    try std.testing.expectEqualStrings("protocol_version", alertName(70).?);
+    try std.testing.expectEqual(@as(?[]const u8, null), alertName(255));
+}
+
+test "parseGroup takes the registry names and the curves' common aliases" {
+    for (std.enums.values(Group)) |group| {
+        try std.testing.expectEqual(group, parseGroup(group.name()).?);
+    }
+    try std.testing.expectEqual(Group.x25519_mlkem768, parseGroup("x25519mlkem768").?);
+    try std.testing.expectEqual(Group.secp256r1, parseGroup("P-256").?);
+    try std.testing.expectEqual(Group.secp256r1, parseGroup("prime256v1").?);
+    try std.testing.expectEqual(Group.secp384r1, parseGroup("p-384").?);
+    // Registered, and not something zssl can key.
+    try std.testing.expectEqual(@as(?Group, null), parseGroup("x448"));
+    try std.testing.expectEqual(@as(?Group, null), parseGroup("SecP256r1MLKEM768"));
+}
+
+test "keyShares: the preferred group, and a classical fallback behind a post-quantum one" {
+    var out: [2]Group = undefined;
+    // The default: the hybrid and X25519, so a server without the hybrid
+    // answers in one round trip.
+    try std.testing.expectEqualSlices(Group, &.{ .x25519_mlkem768, .x25519 }, keyShares(&groups_default, &out));
+    // The fallback is the first classical group named, whichever it is.
+    try std.testing.expectEqualSlices(Group, &.{ .x25519_mlkem768, .secp256r1 }, keyShares(&.{ .x25519_mlkem768, .secp256r1, .x25519 }, &out));
+    // Classical first: one share, and the hybrid is what a retry reaches.
+    try std.testing.expectEqualSlices(Group, &.{.x25519}, keyShares(&.{ .x25519, .x25519_mlkem768 }, &out));
+    // The hybrid alone is the hybrid alone: asked for, so no fallback.
+    try std.testing.expectEqualSlices(Group, &.{.x25519_mlkem768}, keyShares(&.{.x25519_mlkem768}, &out));
+}
+
+test "Options' defaults are what init derives, so zssl's subset assert holds either way" {
+    const defaults: Options = .{};
+    const derived: Options = .init(defaults.cipher_suites, defaults.groups);
+    try std.testing.expectEqualSlices(Group, derived.keyShareGroups(), defaults.keyShareGroups());
+    // A narrowed list re-derives its shares rather than keeping the default's.
+    const classical: Options = .init(defaults.cipher_suites, &.{ .secp384r1, .x25519 });
+    try std.testing.expectEqualSlices(Group, &.{.secp384r1}, classical.keyShareGroups());
+}
+
+test "clientConfig hands zssl the groups and shares as wire code points" {
+    var entropy: [entropy_bytes]u8 = @splat(0x5a);
+    var trust: Trust = .{ .io = std.testing.io, .bundle = null, .host = "zrk.test" };
+    var reassembly: [reassembly_bytes]u8 = undefined;
+    const options: Options = .init(&.{.aes_256_gcm_sha384}, &.{ .x25519_mlkem768, .secp256r1 });
+    const config = clientConfig(&entropy, "zrk.test", &.{"h2"}, &trust, &options, &reassembly);
+    try std.testing.expectEqualSlices(u16, &.{ 0x11ec, 0x0017 }, config.groups);
+    try std.testing.expectEqualSlices(u16, &.{ 0x11ec, 0x0017 }, config.key_shares);
+    try std.testing.expectEqualSlices(CipherSuite, &.{.aes_256_gcm_sha384}, config.cipher_suites);
+    // `-k`: nothing checked, CertificateVerify included.
+    try std.testing.expectEqual(zssl.ClientHandshake.CertificatePolicy.insecure_no_verification, config.certificate_policy);
+    // An IP literal goes without SNI; a name goes with it.
+    try std.testing.expectEqual(@as(?[]const u8, null), clientConfig(&entropy, "127.0.0.1", &.{"h2"}, &trust, &options, &reassembly).server_name);
+    try std.testing.expectEqualStrings("zrk.test", config.server_name.?);
+}

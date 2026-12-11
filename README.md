@@ -109,6 +109,16 @@ Options:
                             fails the connection if the server declines
       --http3               Speak HTTP/3 over QUIC (https only)
   -k, --insecure            Skip TLS certificate verification
+      --tls-ciphers <LIST>  TLS 1.3 suites to offer, in preference order:
+                            IANA names joined by ':' (default
+                            TLS_AES_128_GCM_SHA256:
+                            TLS_CHACHA20_POLY1305_SHA256:
+                            TLS_AES_256_GCM_SHA384)
+      --tls-groups  <LIST>  Key-exchange groups to offer, in preference
+                            order, joined by ':' (default X25519MLKEM768:
+                            x25519:secp256r1:secp384r1)
+      --tls-cacert  <FILE>  Trust the PEM CA certificates in FILE instead
+                            of the system store
       --plain               Append-only output instead of a live dashboard
 
 Reporting:
@@ -154,6 +164,10 @@ zrk -c100 -d20s --closed http://127.0.0.1:8080/
 
 # HTTPS with the full latency spectrum in the final report
 zrk -c20 -d1m -R500 --latency https://api.example.com/health
+
+# HTTPS under one suite, verified against a private CA (see "TLS")
+zrk -c20 -d1m -R500 --tls-ciphers TLS_AES_256_GCM_SHA384 \
+    --tls-cacert ca.pem https://internal.example/health
 
 # POST with a body and custom headers (-b @payload.json reads a file, @- stdin)
 zrk -c10 -R100 -m POST -b '{"ping":1}' \
@@ -256,6 +270,50 @@ What is different:
 
 A Lua error stops the run, and zrk reports the file and line.
 
+### TLS
+
+`https://` targets speak TLS 1.3, and only TLS 1.3: a server that cannot
+negotiate it fails the handshake. All three transports run the same TLS client,
+[zssl](https://github.com/zoxy-io/zssl) — HTTP/3 in its RFC 9001 QUIC mode — so
+every `--tls-*` flag means the same thing over TCP and QUIC. Certificates are
+verified against the system store unless `-k` says otherwise.
+
+The final report says what the run was measured under, one line per
+combination the handshakes settled on, so a fleet behind a balancer that split
+between two suites says so:
+
+```
+  tls 1.3: TLS_AES_128_GCM_SHA256, X25519MLKEM768  ·  20 handshakes
+```
+
+`--format json` carries the same as a `tls` object, alongside what was offered
+(see [docs/output.md](docs/output.md#tls-what-the-handshakes-settled)).
+
+- `--tls-ciphers` narrows or reorders the suites offered, by IANA name joined
+  with `:` — for instance `TLS_CHACHA20_POLY1305_SHA256` alone, to measure a
+  server under the suite a client without AES hardware would pick. The default
+  offers `TLS_AES_128_GCM_SHA256`, `TLS_CHACHA20_POLY1305_SHA256` and
+  `TLS_AES_256_GCM_SHA384`, in that order.
+- `--tls-groups` does the same for key exchange: `X25519MLKEM768`, `x25519`,
+  `secp256r1` (or `P-256`) and `secp384r1` (or `P-384`). The default offers
+  them in that order — post-quantum first, as current browsers and OpenSSL 3.5
+  do — and the first ClientHello carries two key shares, the hybrid's and
+  X25519's, so a server without the hybrid still answers in one round trip.
+  The hybrid's share is 1,216 bytes and its keypair costs CPU on every
+  handshake; `--tls-groups x25519` measures without it. Whatever group a list
+  leads with gets the first share, and a post-quantum lead also brings the
+  first classical group after it.
+- `--tls-cacert FILE` trusts the PEM certificates in `FILE` *instead of* the
+  system store — the way to verify a server behind a private CA without `-k`,
+  which skips verification and with it the verification's cost.
+
+A server that shares nothing with the offer ends the handshake with an alert,
+and zrk names it:
+
+```
+zrk: no request completed; connecting failed: TlsHandshakeRefused (the server sent a handshake_failure alert; it may share no suite or group with zrk's offer, which --tls-ciphers and --tls-groups set)
+```
+
 ### HTTP/3
 
 `--http3` speaks HTTP/3 over QUIC through
@@ -263,9 +321,10 @@ A Lua error stops the run, and zrk reports the file and line.
 ([#74](https://github.com/zoxy-io/zrk/issues/74)). It works, and the latency it
 reports means what every other transport's does — the coordinated-omission
 correction, `--deadline` shedding and the backlog gauge are the same code
-reading the same clock. Certificates are verified the same way too: `tls.Trust`
-builds the chain to a system anchor and matches the name for all three
-transports, so `-k/--insecure` is an opt-out here exactly as it is elsewhere.
+reading the same clock. TLS is the same too: the zssl client the TCP
+transports run, in QUIC mode, with the same trust decision, so `-k/--insecure`
+and every `--tls-*` flag mean here exactly what they mean elsewhere (see
+"TLS").
 
 Three things are worth knowing before quoting a number from it:
 
